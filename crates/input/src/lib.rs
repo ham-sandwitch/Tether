@@ -63,6 +63,16 @@ pub fn has_permission() -> bool {
     imp::has_permission()
 }
 
+/// Current pointer position in desktop coordinates.
+pub fn cursor_position() -> Option<(f64, f64)> {
+    imp::cursor_position()
+}
+
+/// Move the pointer without generating input events an app would act on.
+pub fn warp_cursor(x: f64, y: f64) {
+    imp::warp_cursor(x, y)
+}
+
 /// Records events instead of injecting them (tests, unsupported platforms).
 #[derive(Default)]
 pub struct RecordingInjector {
@@ -89,6 +99,18 @@ mod imp {
 
     pub fn has_permission() -> bool {
         true
+    }
+
+    pub fn cursor_position() -> Option<(f64, f64)> {
+        let mut p = windows::Win32::Foundation::POINT::default();
+        unsafe { GetCursorPos(&mut p).ok()? };
+        Some((p.x as f64, p.y as f64))
+    }
+
+    pub fn warp_cursor(x: f64, y: f64) {
+        unsafe {
+            let _ = SetCursorPos(x as i32, y as i32);
+        }
     }
 
     pub fn new() -> Result<Box<dyn InputInjector>> {
@@ -211,6 +233,21 @@ mod imp {
             fn AXIsProcessTrusted() -> bool;
         }
         unsafe { AXIsProcessTrusted() }
+    }
+
+    pub fn cursor_position() -> Option<(f64, f64)> {
+        let p = current_pos();
+        Some((p.x, p.y))
+    }
+
+    pub fn warp_cursor(x: f64, y: f64) {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
+        }
+        unsafe {
+            CGWarpMouseCursorPosition(CGPoint::new(x, y));
+        }
     }
 
     pub fn new() -> Result<Box<dyn InputInjector>> {
@@ -373,6 +410,12 @@ mod imp {
     pub fn has_permission() -> bool {
         false
     }
+
+    pub fn cursor_position() -> Option<(f64, f64)> {
+        None
+    }
+
+    pub fn warp_cursor(_x: f64, _y: f64) {}
 
     pub fn new() -> Result<Box<dyn InputInjector>> {
         tracing::warn!("input injection is not implemented on this platform; events are ignored");
