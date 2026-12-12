@@ -1,0 +1,96 @@
+# Tether
+
+Tether links your Windows and Mac computers on the same network:
+
+- **Remote desktop, both ways.** View and control the other computer's screen from either side.
+- **Notification sync.** Notifications on one computer appear on the other.
+- **Clipboard sync.** Copy on one computer, paste on the other (text and images).
+- **File transfer.** Drop files on a device to send them. Interrupted transfers resume, and every file is checked with SHA-256 when it arrives.
+- **Shared keyboard and mouse.** Move the pointer past a screen edge to control the other computer with this keyboard and mouse, like a software KVM switch.
+- **Wake-on-LAN and power actions.** Wake, lock, sleep, restart or shut down the other computer.
+
+Each feature can be turned on or off separately for each paired device. Remote control asks first by default.
+
+## How it works
+
+Every install runs the same agent. It serves this computer to its paired devices and connects to theirs, so every feature works in both directions.
+
+```
+crates/
+  proto      wire messages and framing (postcard), video chunking
+  net        device identity, pinned-certificate QUIC (quinn), SPAKE2 pairing, mDNS discovery
+  files      resumable, verified file transfer
+  clipboard  clipboard sync with loop prevention (arboard)
+  system     Wake-on-LAN, lock/sleep/restart/shutdown
+  notify     notification listener (Windows) / Notification Center reader (macOS), toasts
+  capture    screen capture: xcap (ScreenCaptureKit on macOS, DXGI/WGC on Windows)
+  codec      H.264 encode/decode (OpenH264)
+  input      input injection (SendInput / CGEvent) and physical key maps
+  viewer     the remote-desktop window (winit + softbuffer), run as a child process
+  kvm        global input hooks and edge-crossing logic
+  agent      the service tying it together, plus `tetherd` (headless agent)
+app/         Tauri v2 desktop app: tray icon, settings window (plain HTML/JS in app/ui)
+```
+
+- **Security.** Each device has its own self-signed certificate. Pairing uses a 6-digit code with SPAKE2: both certificate fingerprints are bound into the exchange, so a man-in-the-middle can't pair. After pairing, each device pins the other's fingerprint and refuses connections from any other certificate. All traffic is TLS 1.3 over QUIC.
+- **Transport.** There is one QUIC connection per device pair. Control messages, input, clipboard and each file use separate streams, so a large file never delays the mouse. Video goes in unreliable datagrams. When a frame is lost, the viewer asks for a keyframe and the host lowers the bitrate.
+- **Discovery.** Devices find each other with mDNS (`_tether._udp`), on UDP port 47800 when it's free. If discovery is blocked on the network, use **Connect by address** instead.
+- **Internet access later.** Connection setup sits behind a `Connector` trait (`crates/net/src/transport.rs`). A relay or hole-punching connector can be added without changing any feature code.
+
+## Building
+
+You need Rust (stable) and Node.js 18+.
+
+```bash
+cd app && npm install
+```
+
+```bash
+npx tauri build
+```
+
+This produces an `.msi` and a setup `.exe` on Windows, and a `.app` and `.dmg` on macOS, under `target/release/bundle/`. For a development run:
+
+```bash
+npx tauri dev
+```
+
+To run the tests:
+
+```bash
+cargo test
+```
+
+The tests cover the protocol, pairing (including wrong codes and mismatched certificates), the QUIC transport, file resume and corruption handling, clipboard loop prevention, the H.264 round trip, key maps, KVM edge logic, and an end-to-end test that runs two agents over loopback and exercises every feature in both directions with fake OS backends.
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the tests on Linux, Windows and macOS, then builds the Windows installers and a universal macOS `.dmg`.
+
+`tetherd` is a headless agent with a text console, useful for debugging:
+
+```bash
+cargo run --bin tetherd -- --config /tmp/tether-a
+```
+
+## Permissions each OS asks for
+
+| | macOS | Windows |
+|---|---|---|
+| Let others view this screen | Screen Recording | nothing extra |
+| Let others control this computer, shared keyboard and mouse | Accessibility | nothing extra |
+| Sync this computer's notifications | Full Disk Access (see the limitations below) | Settings › Privacy › Notifications, and the MSIX build (see the limitations below) |
+| Network | "Local Network" prompt on first run | Windows Firewall prompt on first run: allow private networks |
+
+The Settings tab shows what's missing and opens the right System Settings page.
+
+## Known limitations
+
+- **Notification reading on macOS is best effort.** macOS has no public API for reading other apps' notifications, so Tether reads Notification Center's own database. That needs Full Disk Access, and a macOS update may break it. Showing notifications that come from the other computer works normally.
+- **Notification reading on Windows needs package identity.** `UserNotificationListener` only works for packaged apps. The `.msi` and `.exe` installers don't have package identity, so with them the app reports that notification reading is unavailable. Everything else works, including showing notifications from the Mac. Shipping an MSIX, or a sparse package alongside the installer, is the next packaging step.
+- **H.264 encoding is software-only.** Tether uses OpenH264 for now. It is fine for 1080p at 30 fps on a modern CPU. Hardware encoders (Media Foundation, VideoToolbox) can plug in behind the `VideoEncoder` trait.
+- **H.264 patent licensing.** OpenH264 is compiled from source here, and Cisco's royalty-free H.264 patent coverage only applies to Cisco's own prebuilt binaries. Check this before distributing builds publicly. Alternatives are loading Cisco's binary at runtime (the `openh264` crate's `libloading` feature) or using the OS hardware encoders.
+- **Reserved shortcuts stay local.** While viewing, shortcuts the local OS reserves (Cmd+Tab, the Windows key, Ctrl+Alt+Del) act on the local computer. On Windows, the UAC secure desktop cannot be controlled remotely.
+- **Shared keyboard and mouse.** Only one linked device at a time. The return hotkey is Ctrl+Alt+Esc. Multiple displays are treated as one bounding rectangle.
+- **No audio, and no clipboard file copying.** Remote desktop has no audio. Use file transfer for copying files.
+- **LAN only.** There is no internet relay yet (see "Internet access later" above).
+- **Unsigned builds.** macOS Gatekeeper needs right-click › Open the first time, and macOS forgets privacy permissions when an unsigned app changes. Windows SmartScreen also shows a warning. Signing needs an Apple Developer ID and a Windows code-signing certificate.
+- **Key storage.** The device key is stored in the app's config folder (only your user account can read it), not in the OS keychain.

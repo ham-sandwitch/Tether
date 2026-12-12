@@ -287,9 +287,12 @@ pub fn chunk_frame(session: u32, frame: u32, keyframe: bool, data: &[u8]) -> Vec
 
 /// Reassembles [`VideoChunk`]s into whole frames, dropping frames that are
 /// superseded before they complete.
+/// Frame number, keyframe flag, the chunks received so far, and how many.
+type PartialFrame = (u32, bool, Vec<Option<Vec<u8>>>, usize);
+
 #[derive(Default)]
 pub struct FrameAssembler {
-    current: Option<(u32, bool, Vec<Option<Vec<u8>>>, usize)>,
+    current: Option<PartialFrame>,
     /// Frames that were started but never completed.
     pub lost: u32,
     last_complete: Option<u32>,

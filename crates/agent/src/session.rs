@@ -327,11 +327,8 @@ async fn watch_close(inner: Arc<Inner>, s: Arc<PeerSession>) {
 }
 
 async fn control_reader(inner: Arc<Inner>, s: Arc<PeerSession>, mut recv: quinn::RecvStream) {
-    loop {
-        match read_frame::<_, Control>(&mut recv).await {
-            Ok(Some(m)) => handle_control(&inner, &s, m),
-            Ok(None) | Err(_) => break,
-        }
+    while let Ok(Some(m)) = read_frame::<_, Control>(&mut recv).await {
+        handle_control(&inner, &s, m);
     }
     s.conn.close(0u32.into(), b"control stream ended");
 }

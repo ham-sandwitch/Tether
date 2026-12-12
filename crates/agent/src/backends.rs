@@ -12,17 +12,20 @@ use tether_input::InputInjector;
 use tether_proto::{ClipboardItem, Control, DisplayInfo, InputEvent, Notification, SystemAction};
 
 type Factory<T> = Arc<dyn Fn() -> Result<T> + Send + Sync>;
+type ScreenFactory = Arc<dyn Fn(Option<u32>, u32) -> Result<Box<dyn ScreenSource>> + Send + Sync>;
+type DisplayList = Arc<dyn Fn() -> Vec<(DisplayInfo, DisplayGeometry)> + Send + Sync>;
+type ShowNotification = Arc<dyn Fn(&str, &Notification) + Send + Sync>;
 
 /// Everything that touches the OS, so tests can substitute fakes.
 #[derive(Clone)]
 pub struct Backends {
     pub clipboard: Option<Factory<Box<dyn ClipboardBackend>>>,
     pub injector: Factory<Box<dyn InputInjector>>,
-    pub screen: Arc<dyn Fn(Option<u32>, u32) -> Result<Box<dyn ScreenSource>> + Send + Sync>,
-    pub displays: Arc<dyn Fn() -> Vec<(DisplayInfo, DisplayGeometry)> + Send + Sync>,
+    pub screen: ScreenFactory,
+    pub displays: DisplayList,
     /// Start the OS notification listener.
     pub notifications: bool,
-    pub show_notification: Arc<dyn Fn(&str, &Notification) + Send + Sync>,
+    pub show_notification: ShowNotification,
     pub system_action: Arc<dyn Fn(SystemAction) -> Result<()> + Send + Sync>,
     /// Install global input hooks for the shared keyboard/mouse.
     pub kvm_hook: bool,
