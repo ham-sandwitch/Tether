@@ -6,3 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+mac_address = "1.2.2"
+tether-proto = { version = "0.1.0", path = "../proto" }
+tokio = { version = "1.53.4", features = ["net"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tokio = { version = "1.53.4", features = ["rt", "macros"] }
