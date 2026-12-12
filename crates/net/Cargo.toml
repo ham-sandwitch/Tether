@@ -1,0 +1,29 @@
+[package]
+name = "tether-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+directories = "6.0.0"
+hex = "0.4.3"
+hmac = "0.12.1"
+mdns-sd = "0.22.1"
+quinn = "0.11.9"
+rand = "0.9.5"
+rcgen = "0.14.7"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+spake2 = "0.4.0"
+subtle = "2.6.1"
+tether-proto = { version = "0.1.0", path = "../proto" }
+thiserror = "2.0.21"
+tokio = { version = "1.53.4", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tempfile = "3.27.0"

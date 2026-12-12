@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+tether-proto = { path = "crates/proto" }
+tether-net = { path = "crates/net" }
+tether-files = { path = "crates/files" }
+tether-clipboard = { path = "crates/clipboard" }
+tether-system = { path = "crates/system" }
+tether-notify = { path = "crates/notify" }
+tether-capture = { path = "crates/capture" }
+tether-codec = { path = "crates/codec" }
+tether-input = { path = "crates/input" }
+tether-kvm = { path = "crates/kvm" }
+tether-viewer = { path = "crates/viewer" }
+tether-agent = { path = "crates/agent" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
