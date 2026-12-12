@@ -6,3 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+openh264 = "0.6.5"
+tracing = "0.1.44"

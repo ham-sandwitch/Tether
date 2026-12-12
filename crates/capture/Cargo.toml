@@ -6,3 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow = "1"
+tracing = "0.1"
+tether-proto = { path = "../proto" }
+tether-codec = { path = "../codec" }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+xcap = "0.10.1"
