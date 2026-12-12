@@ -14,10 +14,9 @@ use std::sync::Arc;
 
 pub use logic::{Action, Controller, HookEvent, Receiver, Rect};
 
-/// A running global input hook.
+/// Controls a running global input hook.
 pub struct InputHook {
     grab: Arc<AtomicBool>,
-    pub events: mpsc::Receiver<HookEvent>,
 }
 
 impl InputHook {
@@ -29,12 +28,13 @@ impl InputHook {
     }
 }
 
-/// Install the hook. Needs the Accessibility permission on macOS.
-pub fn start_hook() -> Result<InputHook> {
+/// Install the hook; returns its control handle and its event stream.
+/// Needs the Accessibility permission on macOS.
+pub fn start_hook() -> Result<(InputHook, mpsc::Receiver<HookEvent>)> {
     let grab = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     imp::start(grab.clone(), tx)?;
-    Ok(InputHook { grab, events: rx })
+    Ok((InputHook { grab }, rx))
 }
 
 /// The bounding box of all displays.

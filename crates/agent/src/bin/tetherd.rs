@@ -1,0 +1,126 @@
+//! Headless Tether agent with a line-based console, plus the viewer entry
+//! points the agent launches.
+//!
+//! ```text
+//! tetherd [--config DIR] [--listen ADDR] [--no-discovery]
+//! tetherd --viewer ADDR TOKEN                 # the remote-desktop window
+//! tetherd --headless-viewer ADDR TOKEN N      # test viewer: decode N frames, then quit
+//! ```
+
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use tether_agent::{Agent, AgentConfig};
+use tether_proto::SystemAction;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--viewer") {
+        return tether_viewer::run(args.get(2).context("addr")?, args.get(3).context("token")?);
+    }
+    if args.get(1).map(String::as_str) == Some("--headless-viewer") {
+        let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
+        return headless_viewer(args.get(2).context("addr")?, args.get(3).context("token")?, n);
+    }
+    tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into())).init();
+    tokio::runtime::Runtime::new()?.block_on(run(args))
+}
+
+/// Decodes `n` frames, sends one key press, then closes. Prints a summary.
+fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
+    use tether_codec::VideoDecoder;
+    use tether_viewer::{read_msg, write_msg, FromViewer, ToViewer};
+    let mut s = std::net::TcpStream::connect(addr)?;
+    write_msg(&mut s, &FromViewer::Hello { token: token.into() })?;
+    let mut dec = tether_codec::H264Decoder::new()?;
+    let mut decoded = 0;
+    let mut size = (0, 0);
+    while decoded < n {
+        match read_msg::<_, ToViewer>(&mut s)? {
+            Some(ToViewer::Frame { data, .. }) => {
+                if let Some(img) = dec.decode(&data)? {
+                    size = (img.width, img.height);
+                    decoded += 1;
+                }
+            }
+            Some(ToViewer::Start { .. }) => {}
+            Some(ToViewer::End { reason }) => anyhow::bail!("ended early: {reason}"),
+            None => anyhow::bail!("agent closed"),
+        }
+    }
+    let key = tether_proto::InputEvent::Key { key: tether_proto::Key::KeyA, down: true };
+    write_msg(&mut s, &FromViewer::Input(key))?;
+    write_msg(&mut s, &FromViewer::Input(tether_proto::InputEvent::MouseMove { x: 0.5, y: 0.5 }))?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    write_msg(&mut s, &FromViewer::Closed)?;
+    println!("decoded {decoded} frames at {}x{}", size.0, size.1);
+    Ok(())
+}
+
+async fn run(args: Vec<String>) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cfg = AgentConfig::desktop(Some((exe, vec!["--viewer".into()])))?;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                cfg.config_dir = PathBuf::from(args.get(i + 1).context("--config DIR")?);
+                i += 1;
+            }
+            "--listen" => {
+                cfg.listen = args.get(i + 1).context("--listen ADDR")?.parse()?;
+                i += 1;
+            }
+            "--no-discovery" => cfg.discovery = false,
+            o => anyhow::bail!("unknown argument {o}"),
+        }
+        i += 1;
+    }
+    let agent = Agent::start(cfg).await?;
+    println!("Tether {} listening on {}", agent.device_id(), agent.local_addr()?);
+    println!("commands: peers | open-pairing | pair <id|addr> <code> | connect <addr> | send <peer> <path> | view <peer> | lock <peer> | wake <peer> | quit");
+
+    let mut events = agent.subscribe();
+    tokio::spawn(async move {
+        while let Ok(e) = events.recv().await {
+            if !matches!(e, tether_agent::AgentEvent::PeersChanged | tether_agent::AgentEvent::FileProgress { .. }) {
+                println!("event: {}", serde_json::to_string(&e).unwrap_or_default());
+            }
+        }
+    });
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await? {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let r: Result<()> = async {
+            match w.as_slice() {
+                ["peers"] => {
+                    for p in agent.peers() {
+                        println!("{} {:<20} paired={} online={}", p.id, p.name, p.paired, p.online);
+                    }
+                }
+                ["open-pairing"] => println!("pairing code: {}", agent.open_pairing()),
+                ["pair", target, code] => {
+                    let p = agent.pair(target, code).await?;
+                    println!("paired with {}", p.name);
+                }
+                ["connect", addr] => agent.connect(addr.parse()?).await?,
+                ["send", peer, path] => {
+                    agent.send_files(peer, vec![PathBuf::from(path)])?;
+                }
+                ["view", peer] => agent.start_remote(peer, None).await?,
+                ["lock", peer] => agent.system_action(peer, SystemAction::Lock).await?,
+                ["wake", peer] => agent.wake(peer).await?,
+                ["quit"] => std::process::exit(0),
+                [] => {}
+                _ => println!("unknown command"),
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = r {
+            println!("error: {e:#}");
+        }
+    }
+    Ok(())
+}

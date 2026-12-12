@@ -1,0 +1,234 @@
+//! Two agents on loopback, with fake OS backends, exercising every feature
+//! end to end over real QUIC connections.
+
+use anyhow::Result;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tether_agent::{Agent, AgentConfig, AgentEvent, Backends};
+use tether_capture::{DisplayGeometry, ScreenSource, TestPattern};
+use tether_clipboard::ClipboardBackend;
+use tether_input::InputInjector;
+use tether_net::RemotePolicy;
+use tether_proto::{ClipboardContent, DisplayInfo, InputEvent, Key, SystemAction};
+
+#[derive(Clone, Default)]
+struct Fakes {
+    clipboard: Arc<Mutex<Option<ClipboardContent>>>,
+    injected: Arc<Mutex<Vec<InputEvent>>>,
+    actions: Arc<Mutex<Vec<SystemAction>>>,
+}
+
+struct SharedClipboard(Arc<Mutex<Option<ClipboardContent>>>);
+impl ClipboardBackend for SharedClipboard {
+    fn read(&mut self) -> Result<Option<ClipboardContent>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn write(&mut self, c: &ClipboardContent) -> Result<()> {
+        *self.0.lock().unwrap() = Some(c.clone());
+        Ok(())
+    }
+}
+
+struct SharedInjector(Arc<Mutex<Vec<InputEvent>>>);
+impl InputInjector for SharedInjector {
+    fn inject(&mut self, ev: InputEvent) -> Result<()> {
+        self.0.lock().unwrap().push(ev);
+        Ok(())
+    }
+    fn set_target(&mut self, _geo: DisplayGeometry) {}
+}
+
+fn backends(f: &Fakes) -> Backends {
+    let (cb, inj, act) = (f.clipboard.clone(), f.injected.clone(), f.actions.clone());
+    Backends {
+        clipboard: Some(Arc::new(move || Ok(Box::new(SharedClipboard(cb.clone())) as Box<dyn ClipboardBackend>))),
+        injector: Arc::new(move || Ok(Box::new(SharedInjector(inj.clone())) as Box<dyn InputInjector>)),
+        screen: Arc::new(|_, fps| Ok(Box::new(TestPattern::new(320, 240, fps)) as Box<dyn ScreenSource>)),
+        displays: Arc::new(|| {
+            vec![(
+                DisplayInfo { id: 0, name: "Test".into(), width: 640, height: 480, primary: true },
+                DisplayGeometry { x: 0, y: 0, width: 640, height: 480 },
+            )]
+        }),
+        notifications: false,
+        show_notification: Arc::new(|_, _| {}),
+        system_action: Arc::new(move |a| {
+            act.lock().unwrap().push(a);
+            Ok(())
+        }),
+        kvm_hook: false,
+    }
+}
+
+async fn agent(dir: &std::path::Path, f: &Fakes) -> Agent {
+    let viewer = PathBuf::from(env!("CARGO_BIN_EXE_tetherd"));
+    let cfg = AgentConfig {
+        config_dir: dir.to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        discovery: false,
+        viewer_command: Some((viewer, vec!["--headless-viewer".into()])),
+        backends: backends(f),
+    };
+    let a = Agent::start(cfg).await.unwrap();
+    let mut s = a.settings();
+    s.download_dir = dir.join("downloads");
+    a.set_settings(s).unwrap();
+    a
+}
+
+async fn wait_for<F: Fn() -> bool>(what: &str, f: F) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+async fn next_event<F: Fn(&AgentEvent) -> bool>(rx: &mut tokio::sync::broadcast::Receiver<AgentEvent>, f: F) -> AgentEvent {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Ok(e) if f(&e) => return e,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await
+    .expect("event did not arrive")
+}
+
+fn online(a: &Agent, id: &str) -> bool {
+    a.peers().iter().any(|p| p.id == id && p.online)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_and_use_every_feature() {
+    let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("info").try_init();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (fa, fb) = (Fakes::default(), Fakes::default());
+    *fa.clipboard.lock().unwrap() = Some(ClipboardContent::Text("a-start".into()));
+    *fb.clipboard.lock().unwrap() = Some(ClipboardContent::Text("b-start".into()));
+    let a = agent(da.path(), &fa).await;
+    let b = agent(db.path(), &fb).await;
+    let (ida, idb) = (a.device_id(), b.device_id());
+    let b_addr = b.local_addr().unwrap().to_string();
+
+    // --- Pairing: a wrong code fails, the right one works.
+    let code = b.open_pairing();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    assert!(a.pair(&b_addr, wrong).await.is_err());
+    let peer = a.pair(&b_addr, &code).await.unwrap();
+    assert_eq!(peer.id, idb);
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+
+    // Unpaired devices are refused.
+    let stranger_dir = tempfile::tempdir().unwrap();
+    let stranger = agent(stranger_dir.path(), &Fakes::default()).await;
+    assert!(stranger.connect(b.local_addr().unwrap()).await.is_err());
+
+    // --- Clipboard: A copies, B receives, nothing echoes back.
+    tokio::time::sleep(Duration::from_millis(700)).await; // let both prime their startup content
+    *fa.clipboard.lock().unwrap() = Some(ClipboardContent::Text("hello from A".into()));
+    wait_for("clipboard sync", || fb.clipboard.lock().unwrap().as_ref() == Some(&ClipboardContent::Text("hello from A".into()))).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(fa.clipboard.lock().unwrap().as_ref(), Some(&ClipboardContent::Text("hello from A".into())));
+
+    // --- File transfer A → B.
+    let mut ev_b = b.subscribe();
+    let src = da.path().join("notes.txt");
+    std::fs::write(&src, b"tether file transfer test").unwrap();
+    a.send_files(&idb, vec![src]).unwrap();
+    let done = next_event(&mut ev_b, |e| matches!(e, AgentEvent::FileFinished { incoming: true, .. })).await;
+    let AgentEvent::FileFinished { path: Some(path), error: None, .. } = done else { panic!("{done:?}") };
+    assert_eq!(std::fs::read(path).unwrap(), b"tether file transfer test");
+
+    // --- System actions are refused until allowed.
+    let mut ev_a = a.subscribe();
+    a.system_action(&idb, SystemAction::Lock).await.unwrap();
+    let r = next_event(&mut ev_a, |e| matches!(e, AgentEvent::SystemActionResult { .. })).await;
+    assert!(matches!(r, AgentEvent::SystemActionResult { ok: false, .. }));
+    let mut perms = b.peers().into_iter().find(|p| p.id == ida).unwrap().permissions.unwrap();
+    perms.system_actions = true;
+    b.set_permissions(&ida, perms.clone()).unwrap();
+    a.system_action(&idb, SystemAction::Lock).await.unwrap();
+    let r = next_event(&mut ev_a, |e| matches!(e, AgentEvent::SystemActionResult { .. })).await;
+    assert!(matches!(r, AgentEvent::SystemActionResult { ok: true, .. }));
+    wait_for("lock performed", || fb.actions.lock().unwrap().as_slice() == [SystemAction::Lock]).await;
+
+    // --- Remote desktop A views B; B is asked first.
+    let mut ev_b = b.subscribe();
+    a.start_remote(&idb, None).await.unwrap();
+    let req = next_event(&mut ev_b, |e| matches!(e, AgentEvent::RemoteRequest { .. })).await;
+    let AgentEvent::RemoteRequest { request_id, .. } = req else { unreachable!() };
+    b.answer_remote_request(request_id, true);
+    next_event(&mut ev_b, |e| matches!(e, AgentEvent::Hosting { active: true, .. })).await;
+    // The headless viewer decodes frames, sends a key press and a click position, then closes.
+    let ended = next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
+    assert!(matches!(&ended, AgentEvent::Viewing { reason: Some(r), .. } if r.contains("closed")), "{ended:?}");
+    next_event(&mut ev_b, |e| matches!(e, AgentEvent::Hosting { active: false, .. })).await;
+    let injected = fb.injected.lock().unwrap().clone();
+    assert!(injected.contains(&InputEvent::Key { key: Key::KeyA, down: true }), "{injected:?}");
+    assert!(injected.contains(&InputEvent::MouseMove { x: 0.5, y: 0.5 }));
+    assert!(injected.contains(&InputEvent::ReleaseAll));
+
+    // --- Denied when the host's policy says so.
+    perms.remote_control = RemotePolicy::Deny;
+    b.set_permissions(&ida, perms.clone()).unwrap();
+    a.start_remote(&idb, None).await.unwrap();
+    let r = next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
+    assert!(matches!(&r, AgentEvent::Viewing { reason: Some(r), .. } if r.contains("declined")), "{r:?}");
+
+    // --- And works the other way round (B views A), with "always allow".
+    let mut pa = a.peers().into_iter().find(|p| p.id == idb).unwrap().permissions.unwrap();
+    pa.remote_control = RemotePolicy::AlwaysAllow;
+    a.set_permissions(&idb, pa).unwrap();
+    let mut ev_b = b.subscribe();
+    b.start_remote(&ida, None).await.unwrap();
+    next_event(&mut ev_b, |e| matches!(e, AgentEvent::Viewing { active: true, .. })).await;
+    next_event(&mut ev_b, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
+    assert!(fa.injected.lock().unwrap().contains(&InputEvent::Key { key: Key::KeyA, down: true }));
+
+    // --- Unpairing drops the connection and stops reconnection.
+    a.unpair(&idb).unwrap();
+    wait_for("disconnect", || !online(&b, &ida)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_requires_open_window() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = agent(da.path(), &Fakes::default()).await;
+    let b = agent(db.path(), &Fakes::default()).await;
+    let err = a.pair(&b.local_addr().unwrap().to_string(), "123456").await.unwrap_err();
+    assert!(err.to_string().contains("not accepting pairing"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnects_after_restart() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let b = agent(db.path(), &fakes).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let idb = b.device_id();
+    wait_for("connection", || online(&a, &idb)).await;
+    a.shutdown().await;
+    wait_for("disconnect", || !online(&b, &a.device_id())).await;
+    // A fresh agent with the same identity (same config dir).
+    let cfg = AgentConfig {
+        config_dir: da.path().to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        discovery: false,
+        viewer_command: None,
+        backends: backends(&fakes),
+    };
+    let a2 = Agent::start(cfg).await.unwrap();
+    assert_eq!(a2.device_id(), a.device_id());
+    a2.connect(b.local_addr().unwrap()).await.unwrap();
+    wait_for("reconnect", || online(&a2, &idb)).await;
+}

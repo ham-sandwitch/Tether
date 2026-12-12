@@ -1,14 +1,439 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! The Tether agent: one background service per machine that serves this
+//! machine to its paired peers and drives every feature in both directions.
+//!
+//! The Tauri app (or `tetherd`, the headless binary) creates one [`Agent`],
+//! calls its methods from the UI, and shows the [`AgentEvent`]s it emits.
+
+mod backends;
+mod kvm;
+mod remote;
+mod session;
+mod settings;
+
+pub use backends::Backends;
+pub use settings::Settings;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tether_net::{DiscoveredPeer, DiscoveryEvent, Identity, Node, PairedPeer, PeerStore, Permissions};
+use tether_proto::{Control, DeviceInfo, Os, SystemAction};
+use tokio::sync::{broadcast, oneshot};
+
+/// Default UDP port. If it's taken, any free port is used (peers find it via mDNS).
+pub const DEFAULT_PORT: u16 = 47800;
+
+pub struct AgentConfig {
+    /// Where identity, peers and settings are stored.
+    pub config_dir: PathBuf,
+    /// Address to listen on; port 0 means [`DEFAULT_PORT`] or any free port.
+    pub listen: SocketAddr,
+    /// Advertise and browse with mDNS.
+    pub discovery: bool,
+    /// Program and leading arguments that start the viewer window; the agent
+    /// appends the loopback address and a one-time token.
+    pub viewer_command: Option<(PathBuf, Vec<String>)>,
+    pub backends: Backends,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl AgentConfig {
+    /// Defaults for the desktop app: per-user config dir, all interfaces, mDNS on.
+    pub fn desktop(viewer_command: Option<(PathBuf, Vec<String>)>) -> Result<Self> {
+        let dirs = directories::ProjectDirs::from("app", "Tether", "Tether").context("no home directory")?;
+        Ok(Self {
+            config_dir: dirs.config_dir().to_path_buf(),
+            listen: "0.0.0.0:0".parse().unwrap(),
+            discovery: true,
+            viewer_command,
+            backends: Backends::system(),
+        })
+    }
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+/// What the UI needs to know about a device.
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerView {
+    pub id: String,
+    pub name: String,
+    pub os: Os,
+    pub paired: bool,
+    pub online: bool,
+    pub permissions: Option<Permissions>,
+    pub can_wake: bool,
+    pub viewing: bool,
+    pub hosting: bool,
+    pub kvm_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    PeersChanged,
+    PairingCode { code: String, expires_in_secs: u64 },
+    PairingClosed,
+    Paired { peer_id: String, name: String },
+    PairingFailed { reason: String },
+    /// A peer wants to view and control this machine; answer with
+    /// [`Agent::answer_remote_request`].
+    RemoteRequest { request_id: u64, peer_id: String, name: String },
+    /// This machine is (or stopped) being viewed by a peer.
+    Hosting { peer_id: String, name: String, active: bool },
+    /// This machine is (or stopped) viewing a peer.
+    Viewing { peer_id: String, active: bool, reason: Option<String> },
+    FileProgress { transfer_id: u64, peer_id: String, name: String, incoming: bool, done: u64, total: u64 },
+    FileFinished { transfer_id: u64, peer_id: String, name: String, incoming: bool, path: Option<String>, error: Option<String> },
+    NotificationsStatus { status: String, detail: Option<String> },
+    SystemActionResult { peer_id: String, action: SystemAction, ok: bool, error: Option<String> },
+    Kvm { peer_id: String, active: bool },
+    Error { message: String },
+}
+
+pub(crate) struct PairingWindow {
+    code: String,
+    expires: Instant,
+    failures: u32,
+}
+
+pub(crate) struct Inner {
+    pub node: Node,
+    pub store: Mutex<PeerStore>,
+    pub settings: Mutex<Settings>,
+    pub settings_path: PathBuf,
+    pub sessions: Mutex<HashMap<String, Arc<session::PeerSession>>>,
+    pub discovered: Mutex<HashMap<String, DiscoveredPeer>>,
+    pub events: broadcast::Sender<AgentEvent>,
+    pub pairing: Mutex<Option<PairingWindow>>,
+    pub remote_requests: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    pub backends: Backends,
+    pub viewer_command: Option<(PathBuf, Vec<String>)>,
+    pub info: Mutex<DeviceInfo>,
+    pub features: backends::FeatureHandles,
+    pub kvm: kvm::KvmState,
+    pub shut_down: std::sync::atomic::AtomicBool,
+}
+
+impl Inner {
+    pub fn emit(&self, e: AgentEvent) {
+        let _ = self.events.send(e);
+    }
+
+    pub fn session(&self, peer_id: &str) -> Option<Arc<session::PeerSession>> {
+        self.sessions.lock().unwrap().get(peer_id).cloned()
+    }
+
+    pub fn peer(&self, peer_id: &str) -> Option<PairedPeer> {
+        self.store.lock().unwrap().get(peer_id).cloned()
+    }
+
+    pub fn permissions(&self, peer_id: &str) -> Permissions {
+        self.peer(peer_id).map(|p| p.permissions).unwrap_or_default()
+    }
+
+    pub fn device_info(&self) -> DeviceInfo {
+        self.info.lock().unwrap().clone()
+    }
+
+    pub fn my_id(&self) -> String {
+        self.node.identity.device_id()
+    }
+}
+
+#[derive(Clone)]
+pub struct Agent {
+    pub(crate) inner: Arc<Inner>,
+    _discovery: Option<Arc<tether_net::Discovery>>,
+}
+
+fn bind(identity: Identity, listen: SocketAddr) -> Result<Node> {
+    if listen.port() == 0 {
+        let preferred = SocketAddr::new(listen.ip(), DEFAULT_PORT);
+        if let Ok(n) = Node::bind(identity.clone(), preferred) {
+            return Ok(n);
+        }
+    }
+    Node::bind(identity, listen)
+}
+
+impl Agent {
+    /// Start the agent. Must be called inside a Tokio runtime.
+    pub async fn start(cfg: AgentConfig) -> Result<Self> {
+        std::fs::create_dir_all(&cfg.config_dir)?;
+        let identity = Identity::load_or_create(&cfg.config_dir)?;
+        let store = PeerStore::open(cfg.config_dir.join("peers.json"))?;
+        let settings_path = cfg.config_dir.join("settings.json");
+        let settings = Settings::load(&settings_path);
+        let node = bind(identity, cfg.listen)?;
+        let port = node.local_addr()?.port();
+        let info = DeviceInfo {
+            id: node.identity.device_id(),
+            name: settings.device_name.clone(),
+            os: Os::current(),
+            macs: tether_system::local_macs(),
+            displays: (cfg.backends.displays)().into_iter().map(|(d, _)| d).collect(),
+        };
+        let (events, _) = broadcast::channel(256);
+        let inner = Arc::new(Inner {
+            node,
+            store: Mutex::new(store),
+            settings: Mutex::new(settings),
+            settings_path,
+            sessions: Mutex::new(HashMap::new()),
+            discovered: Mutex::new(HashMap::new()),
+            events,
+            pairing: Mutex::new(None),
+            remote_requests: Mutex::new(HashMap::new()),
+            features: backends::FeatureHandles::default(),
+            backends: cfg.backends,
+            viewer_command: cfg.viewer_command,
+            info: Mutex::new(info),
+            kvm: kvm::KvmState::default(),
+            shut_down: std::sync::atomic::AtomicBool::new(false),
+        });
+        tracing::info!(id = %inner.my_id(), port, "agent started");
+
+        tokio::spawn(session::accept_loop(inner.clone()));
+        tokio::spawn(session::reconnect_loop(inner.clone()));
+        backends::start_features(&inner);
+        kvm::start(&inner);
+
+        let discovery = if cfg.discovery {
+            let name = inner.settings.lock().unwrap().device_name.clone();
+            match tether_net::Discovery::start(&inner.my_id(), &name, port) {
+                Ok((d, rx)) => {
+                    tokio::spawn(discovery_loop(inner.clone(), rx));
+                    Some(Arc::new(d))
+                }
+                Err(e) => {
+                    tracing::warn!("mDNS discovery unavailable: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self { inner, _discovery: discovery })
+    }
+
+    /// Close every connection and stop listening.
+    pub async fn shutdown(&self) {
+        self.inner.shut_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sessions: Vec<_> = self.inner.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        for s in sessions {
+            remote::stop_hosting_session(&self.inner, &s, "shutting down");
+            s.conn.close(0u32.into(), b"shutting down");
+        }
+        self.inner.node.endpoint.close(0u32.into(), b"shutting down");
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.inner.node.endpoint.wait_idle()).await;
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn device_id(&self) -> String {
+        self.inner.my_id()
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.inner.node.local_addr()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.inner.settings.lock().unwrap().clone()
+    }
+
+    pub fn set_settings(&self, s: Settings) -> Result<()> {
+        s.save(&self.inner.settings_path)?;
+        self.inner.info.lock().unwrap().name = s.device_name.clone();
+        *self.inner.settings.lock().unwrap() = s;
+        Ok(())
+    }
+
+    /// Paired and discovered devices, paired first.
+    pub fn peers(&self) -> Vec<PeerView> {
+        let inner = &self.inner;
+        let sessions = inner.sessions.lock().unwrap();
+        let discovered = inner.discovered.lock().unwrap();
+        let kvm_peer = inner.kvm.active_peer();
+        let mut out: Vec<PeerView> = inner
+            .store
+            .lock()
+            .unwrap()
+            .all()
+            .iter()
+            .map(|p| {
+                let s = sessions.get(&p.id);
+                PeerView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    os: p.os,
+                    paired: true,
+                    online: s.is_some(),
+                    permissions: Some(p.permissions.clone()),
+                    can_wake: !p.macs.is_empty(),
+                    viewing: s.map(|s| s.is_viewing()).unwrap_or(false),
+                    hosting: s.map(|s| s.is_hosting()).unwrap_or(false),
+                    kvm_active: kvm_peer.as_deref() == Some(p.id.as_str()),
+                }
+            })
+            .collect();
+        for d in discovered.values() {
+            if !out.iter().any(|p| p.id == d.id) {
+                out.push(PeerView {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    os: d.os,
+                    paired: false,
+                    online: true,
+                    permissions: None,
+                    can_wake: false,
+                    viewing: false,
+                    hosting: false,
+                    kvm_active: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// Show a pairing code for 2 minutes; the other device types it in.
+    pub fn open_pairing(&self) -> String {
+        let code = tether_net::pairing::generate_code();
+        let secs = 120;
+        *self.inner.pairing.lock().unwrap() =
+            Some(PairingWindow { code: code.clone(), expires: Instant::now() + Duration::from_secs(secs), failures: 0 });
+        self.inner.emit(AgentEvent::PairingCode { code: code.clone(), expires_in_secs: secs });
+        let inner = self.inner.clone();
+        let c2 = code.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            let mut p = inner.pairing.lock().unwrap();
+            if p.as_ref().map(|w| w.code == c2).unwrap_or(false) {
+                *p = None;
+                drop(p);
+                inner.emit(AgentEvent::PairingClosed);
+            }
+        });
+        code
+    }
+
+    pub fn close_pairing(&self) {
+        if self.inner.pairing.lock().unwrap().take().is_some() {
+            self.inner.emit(AgentEvent::PairingClosed);
+        }
+    }
+
+    /// Pair with a discovered device (by id) or an address ("192.168.1.20:47800").
+    pub async fn pair(&self, target: &str, code: &str) -> Result<PairedPeer> {
+        let addrs: Vec<SocketAddr> = match self.inner.discovered.lock().unwrap().get(target) {
+            Some(d) => d.addrs.clone(),
+            None => vec![target.parse().map_err(|_| anyhow!("unknown device or address: {target}"))?],
+        };
+        let r = session::pair_with(&self.inner, addrs, code).await;
+        match &r {
+            Ok(p) => self.inner.emit(AgentEvent::Paired { peer_id: p.id.clone(), name: p.name.clone() }),
+            Err(e) => self.inner.emit(AgentEvent::PairingFailed { reason: e.to_string() }),
+        }
+        r
+    }
+
+    pub fn unpair(&self, peer_id: &str) -> Result<()> {
+        self.inner.store.lock().unwrap().remove(peer_id)?;
+        if let Some(s) = self.inner.sessions.lock().unwrap().remove(peer_id) {
+            s.conn.close(1u32.into(), b"unpaired");
+        }
+        self.inner.emit(AgentEvent::PeersChanged);
+        Ok(())
+    }
+
+    pub fn set_permissions(&self, peer_id: &str, perms: Permissions) -> Result<()> {
+        if !self.inner.store.lock().unwrap().update(peer_id, |p| p.permissions = perms)? {
+            bail!("not paired with {peer_id}");
+        }
+        kvm::refresh(&self.inner);
+        self.inner.emit(AgentEvent::PeersChanged);
+        Ok(())
+    }
+
+    /// Connect now to a paired peer at a known address (useful when mDNS is
+    /// blocked on the network).
+    pub async fn connect(&self, addr: SocketAddr) -> Result<()> {
+        session::dial(&self.inner, vec![addr]).await
+    }
+
+    pub fn send_files(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<Vec<u64>> {
+        let s = self.inner.session(peer_id).context("device is offline")?;
+        Ok(paths.into_iter().map(|p| session::spawn_send_file(&self.inner, &s, p)).collect())
+    }
+
+    pub async fn system_action(&self, peer_id: &str, action: SystemAction) -> Result<()> {
+        let s = self.inner.session(peer_id).context("device is offline")?;
+        s.send(Control::System(action))
+    }
+
+    pub async fn wake(&self, peer_id: &str) -> Result<()> {
+        let p = self.inner.peer(peer_id).context("not paired")?;
+        if p.macs.is_empty() {
+            bail!("no network address known for waking {}", p.name);
+        }
+        for mac in p.macs {
+            tether_system::wake(mac).await?;
+        }
+        Ok(())
+    }
+
+    /// Ask to view and control a peer's screen. Opens the viewer window
+    /// once the peer accepts.
+    pub async fn start_remote(&self, peer_id: &str, display: Option<u32>) -> Result<()> {
+        remote::request(&self.inner, peer_id, display).await
+    }
+
+    pub fn stop_remote(&self, peer_id: &str) {
+        remote::stop_viewing(&self.inner, peer_id);
+    }
+
+    /// Stop a peer from viewing this machine.
+    pub fn stop_hosting(&self, peer_id: &str) {
+        remote::stop_hosting(&self.inner, peer_id, "ended by the host");
+    }
+
+    pub fn answer_remote_request(&self, request_id: u64, accept: bool) {
+        if let Some(tx) = self.inner.remote_requests.lock().unwrap().remove(&request_id) {
+            let _ = tx.send(accept);
+        }
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner.settings.lock().unwrap().download_dir.clone()
+    }
+}
+
+async fn discovery_loop(inner: Arc<Inner>, mut rx: tokio::sync::mpsc::Receiver<DiscoveryEvent>) {
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            DiscoveryEvent::Found(p) => {
+                let paired = inner.peer(&p.id).is_some();
+                let online = inner.session(&p.id).is_some();
+                let addrs = p.addrs.clone();
+                inner.discovered.lock().unwrap().insert(p.id.clone(), p);
+                inner.emit(AgentEvent::PeersChanged);
+                if paired && !online {
+                    let i = inner.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = session::dial(&i, addrs).await {
+                            tracing::debug!("dial after discovery failed: {e}");
+                        }
+                    });
+                }
+            }
+            DiscoveryEvent::Lost { id } => {
+                inner.discovered.lock().unwrap().remove(&id);
+                inner.emit(AgentEvent::PeersChanged);
+            }
+        }
     }
 }

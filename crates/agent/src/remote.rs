@@ -1,0 +1,405 @@
+//! Remote desktop, both directions.
+//!
+//! Viewer side: send `RemoteRequest`; when accepted, start the viewer window
+//! process, reassemble video datagrams into frames for it, and forward its
+//! input events. Host side: ask the user (unless the peer is always
+//! allowed), then capture → encode → send datagrams on a dedicated thread.
+
+use crate::backends::InjectMsg;
+use crate::session::PeerSession;
+use crate::{AgentEvent, Inner};
+use anyhow::{bail, Context, Result};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tether_capture::DisplayGeometry;
+use tether_codec::{default_bitrate, fit_size, resize, H264Encoder, VideoEncoder};
+use tether_net::RemotePolicy;
+use tether_proto::{chunk_frame, read_frame, write_frame, Control, FrameAssembler, InputEvent, VideoChunk};
+use tether_viewer::{FromViewer, ToViewer};
+use tokio::sync::{mpsc, Notify};
+
+pub struct HostHandle {
+    pub session_id: u32,
+    pub geometry: DisplayGeometry,
+    stop: Arc<AtomicBool>,
+    keyframe: Arc<AtomicBool>,
+    bitrate: Arc<AtomicU32>,
+    max_bitrate: u32,
+}
+
+pub struct ViewHandle {
+    session_id: Option<u32>,
+    chunks: Option<mpsc::UnboundedSender<VideoChunk>>,
+    stop: Arc<Notify>,
+    reason: Arc<Mutex<Option<String>>>,
+    /// Tell the host when we stop (false when the host ended it).
+    notify_peer: Arc<AtomicBool>,
+}
+
+// ---------------------------------------------------------------- viewer side
+
+pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) -> Result<()> {
+    let s = inner.session(peer_id).context("device is offline")?;
+    if inner.viewer_command.is_none() {
+        bail!("the viewer window is not available in this build");
+    }
+    {
+        let mut v = s.view.lock().unwrap();
+        if v.is_some() {
+            bail!("already viewing {}", s.name());
+        }
+        *v = Some(ViewHandle {
+            session_id: None,
+            chunks: None,
+            stop: Arc::new(Notify::new()),
+            reason: Arc::new(Mutex::new(None)),
+            notify_peer: Arc::new(AtomicBool::new(false)),
+        });
+    }
+    let (max_width, max_height) = (inner.backends.displays)()
+        .iter()
+        .map(|(d, _)| (d.width, d.height))
+        .max_by_key(|(w, h)| w * h)
+        .unwrap_or((1920, 1080));
+    s.send(Control::RemoteRequest { display, max_width, max_height })?;
+    // Give up if the host never answers (e.g. nobody is at the other machine).
+    let (inner2, s2) = (inner.clone(), s.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(75)).await;
+        let pending = s2.view.lock().unwrap().as_ref().map(|v| v.session_id.is_none()).unwrap_or(false);
+        if pending {
+            stop_viewing_local(&inner2, &s2, Some("no answer from the other device".into()));
+        }
+    });
+    Ok(())
+}
+
+pub fn on_accepted(inner: Arc<Inner>, s: Arc<PeerSession>, session_id: u32, width: u32, height: u32) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (stop, reason, notify_peer) = {
+        let mut v = s.view.lock().unwrap();
+        let Some(h) = v.as_mut().filter(|h| h.session_id.is_none()) else {
+            // We didn't ask (or gave up): tell the host to stop.
+            let _ = s.send(Control::RemoteEnd { session: session_id });
+            return;
+        };
+        h.session_id = Some(session_id);
+        h.chunks = Some(tx);
+        (h.stop.clone(), h.reason.clone(), h.notify_peer.clone())
+    };
+    tokio::spawn(async move {
+        let r = run_viewer(&inner, &s, session_id, width, height, rx, stop, reason.clone()).await;
+        if let Err(e) = &r {
+            tracing::warn!("viewer: {e:#}");
+            reason.lock().unwrap().get_or_insert_with(|| e.to_string());
+            notify_peer.store(true, Ordering::SeqCst);
+        }
+        if notify_peer.load(Ordering::SeqCst) {
+            let _ = s.send(Control::RemoteEnd { session: session_id });
+        }
+        *s.view.lock().unwrap() = None;
+        let reason = reason.lock().unwrap().clone();
+        inner.emit(AgentEvent::Viewing { peer_id: s.peer_id.clone(), active: false, reason });
+        inner.emit(AgentEvent::PeersChanged);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_viewer(
+    inner: &Arc<Inner>,
+    s: &Arc<PeerSession>,
+    session_id: u32,
+    width: u32,
+    height: u32,
+    mut chunks: mpsc::UnboundedReceiver<VideoChunk>,
+    stop: Arc<Notify>,
+    reason: Arc<Mutex<Option<String>>>,
+) -> Result<()> {
+    let (prog, args) = inner.viewer_command.clone().context("no viewer")?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let token = hex::encode(rand::random::<[u8; 16]>());
+    let mut child = tokio::process::Command::new(&prog)
+        .args(&args)
+        .arg(addr.to_string())
+        .arg(&token)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("starting viewer {}", prog.display()))?;
+
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept()).await.context("viewer did not start")??;
+    stream.set_nodelay(true)?;
+    let (mut rd, mut wr) = stream.into_split();
+    match read_frame::<_, FromViewer>(&mut rd).await? {
+        Some(FromViewer::Hello { token: t }) if t == token => {}
+        _ => bail!("viewer failed to authenticate"),
+    }
+    let swap = inner.permissions(&s.peer_id).swap_ctrl_meta;
+    write_frame(&mut wr, &ToViewer::Start { title: format!("{} — Tether", s.name()), width, height, swap_ctrl_meta: swap }).await?;
+    inner.emit(AgentEvent::Viewing { peer_id: s.peer_id.clone(), active: true, reason: None });
+    inner.emit(AgentEvent::PeersChanged);
+
+    let (from_tx, mut from_rx) = mpsc::unbounded_channel::<FromViewer>();
+    tokio::spawn(async move {
+        while let Ok(Some(m)) = read_frame::<_, FromViewer>(&mut rd).await {
+            if from_tx.send(m).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut asm = FrameAssembler::default();
+    let mut lost_reported = 0u32;
+    let mut last_kf_req = Instant::now() - Duration::from_secs(10);
+    let mut stats = tokio::time::interval(Duration::from_secs(2));
+    let mut lost_at_stats = 0u32;
+    let local_close = loop {
+        tokio::select! {
+            c = chunks.recv() => {
+                let Some(c) = c else { break false };
+                if let Some((_, key, data)) = asm.push(c) {
+                    write_frame(&mut wr, &ToViewer::Frame { data, keyframe: key }).await?;
+                }
+                if asm.lost > lost_reported && last_kf_req.elapsed() > Duration::from_millis(500) {
+                    lost_reported = asm.lost;
+                    last_kf_req = Instant::now();
+                    let _ = s.send(Control::KeyframeRequest { session: session_id });
+                }
+            }
+            m = from_rx.recv() => match m {
+                Some(FromViewer::Input(ev)) => s.send_input(ev),
+                Some(FromViewer::RequestKeyframe) => { let _ = s.send(Control::KeyframeRequest { session: session_id }); }
+                Some(FromViewer::Hello { .. }) => {}
+                Some(FromViewer::Closed) | None => break true,
+            },
+            _ = stop.notified() => break false,
+            _ = stats.tick() => {
+                let lost = asm.lost - lost_at_stats;
+                lost_at_stats = asm.lost;
+                let _ = s.send(Control::RemoteStats { session: session_id, lost_frames: lost, rtt_ms: s.conn.rtt().as_millis() as u32 });
+            }
+        }
+    };
+    if local_close {
+        reason.lock().unwrap().get_or_insert_with(|| "viewer window closed".into());
+        s.send_input(InputEvent::ReleaseAll);
+        let _ = s.send(Control::RemoteEnd { session: session_id });
+    } else {
+        let why = reason.lock().unwrap().clone().unwrap_or_else(|| "session ended".into());
+        let _ = write_frame(&mut wr, &ToViewer::End { reason: why }).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = child.start_kill();
+    Ok(())
+}
+
+pub fn on_video_chunk(s: &PeerSession, c: VideoChunk) {
+    let v = s.view.lock().unwrap();
+    if let Some(h) = v.as_ref() {
+        if h.session_id == Some(c.session) {
+            if let Some(tx) = &h.chunks {
+                let _ = tx.send(c);
+            }
+        }
+    }
+}
+
+/// Stop viewing because of something that happened remotely (or the
+/// connection dropped): no need to tell the host.
+pub fn stop_viewing_local(inner: &Arc<Inner>, s: &Arc<PeerSession>, why: Option<String>) {
+    let mut v = s.view.lock().unwrap();
+    let Some(h) = v.as_ref() else { return };
+    if h.session_id.is_none() {
+        // Still waiting for an answer: nothing is running yet.
+        *v = None;
+        drop(v);
+        inner.emit(AgentEvent::Viewing { peer_id: s.peer_id.clone(), active: false, reason: why });
+        inner.emit(AgentEvent::PeersChanged);
+        return;
+    }
+    if let Some(w) = why {
+        h.reason.lock().unwrap().get_or_insert(w);
+    }
+    h.stop.notify_one();
+}
+
+/// The user stopped viewing from the app.
+pub fn stop_viewing(inner: &Arc<Inner>, peer_id: &str) {
+    let Some(s) = inner.session(peer_id) else { return };
+    let pending = {
+        let v = s.view.lock().unwrap();
+        match v.as_ref() {
+            Some(h) => {
+                h.notify_peer.store(true, Ordering::SeqCst);
+                h.session_id.is_none()
+            }
+            None => return,
+        }
+    };
+    if pending {
+        let _ = s.send(Control::RemoteEnd { session: 0 });
+    }
+    stop_viewing_local(inner, &s, Some("stopped".into()));
+}
+
+// ------------------------------------------------------------------ host side
+
+pub fn on_request(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, max_w: u32, max_h: u32) {
+    tokio::spawn(async move {
+        if s.is_hosting() {
+            let _ = s.send(Control::RemoteDenied { reason: "already being viewed".into() });
+            return;
+        }
+        let accepted = match inner.permissions(&s.peer_id).remote_control {
+            RemotePolicy::Deny => false,
+            RemotePolicy::AlwaysAllow => true,
+            RemotePolicy::Ask => {
+                let id: u64 = rand::random();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                inner.remote_requests.lock().unwrap().insert(id, tx);
+                inner.emit(AgentEvent::RemoteRequest { request_id: id, peer_id: s.peer_id.clone(), name: s.name() });
+                let r = tokio::time::timeout(Duration::from_secs(60), rx).await;
+                inner.remote_requests.lock().unwrap().remove(&id);
+                matches!(r, Ok(Ok(true)))
+            }
+        };
+        if !accepted {
+            let _ = s.send(Control::RemoteDenied { reason: format!("{} declined the request", inner.device_info().name) });
+            return;
+        }
+        let max_w = if max_w == 0 { 1920 } else { max_w.min(7680) };
+        let max_h = if max_h == 0 { 1080 } else { max_h.min(4320) };
+        start_hosting(inner, s, display, max_w, max_h);
+    });
+}
+
+fn start_hosting(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, max_w: u32, max_h: u32) {
+    let fps = inner.settings.lock().unwrap().remote_fps.clamp(5, 60);
+    std::thread::Builder::new()
+        .name("tether-host".into())
+        .spawn(move || {
+            let session_id: u32 = rand::random::<u32>() | 1;
+            if let Err(e) = host_loop(&inner, &s, session_id, display, fps, max_w, max_h) {
+                tracing::warn!("hosting failed: {e:#}");
+                let _ = s.send(Control::RemoteDenied { reason: format!("could not share the screen: {e}") });
+            }
+            let was = {
+                let mut h = s.host.lock().unwrap();
+                if h.as_ref().map(|h| h.session_id) == Some(session_id) {
+                    *h = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if was {
+                inner.features.inject(InjectMsg { ev: InputEvent::ReleaseAll, target: None, after: None });
+                let _ = s.send(Control::RemoteEnd { session: session_id });
+                inner.emit(AgentEvent::Hosting { peer_id: s.peer_id.clone(), name: s.name(), active: false });
+                inner.emit(AgentEvent::PeersChanged);
+            }
+        })
+        .expect("spawn host thread");
+}
+
+fn host_loop(
+    inner: &Arc<Inner>,
+    s: &Arc<PeerSession>,
+    session_id: u32,
+    display: Option<u32>,
+    fps: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Result<()> {
+    let mut source = (inner.backends.screen)(display, fps)?;
+    let mut frame = None;
+    for _ in 0..20 {
+        if let Some(f) = source.next_frame(Duration::from_millis(250))? {
+            frame = Some(f);
+            break;
+        }
+    }
+    let mut frame = frame.context("the screen produced no frames (is screen recording allowed?)")?;
+    let (w, h) = fit_size(frame.width, frame.height, max_w, max_h);
+    let base = default_bitrate(w, h, fps);
+    let mut enc = H264Encoder::new(w, h, fps, base)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let keyframe = Arc::new(AtomicBool::new(false));
+    let bitrate = Arc::new(AtomicU32::new(base));
+    *s.host.lock().unwrap() = Some(HostHandle {
+        session_id,
+        geometry: source.geometry(),
+        stop: stop.clone(),
+        keyframe: keyframe.clone(),
+        bitrate: bitrate.clone(),
+        max_bitrate: base * 2,
+    });
+    s.send(Control::RemoteAccepted { session: session_id, width: w, height: h })?;
+    inner.emit(AgentEvent::Hosting { peer_id: s.peer_id.clone(), name: s.name(), active: true });
+    inner.emit(AgentEvent::PeersChanged);
+
+    let mut n: u32 = 0;
+    let mut fresh = true;
+    let mut warned = false;
+    while !stop.load(Ordering::SeqCst) {
+        if fresh || keyframe.load(Ordering::SeqCst) {
+            if keyframe.swap(false, Ordering::SeqCst) {
+                enc.request_keyframe();
+            }
+            enc.set_bitrate(bitrate.load(Ordering::SeqCst));
+            let img = if (frame.width, frame.height) == (w, h) { frame.clone() } else { resize(&frame, w, h) };
+            if let Some(out) = enc.encode(&img)? {
+                n = n.wrapping_add(1);
+                for c in chunk_frame(session_id, n, out.keyframe, &out.data) {
+                    let bytes = bytes::Bytes::from(tether_proto::encode(&c)?);
+                    match s.conn.send_datagram(bytes) {
+                        Ok(()) => {}
+                        Err(quinn::SendDatagramError::TooLarge) if !warned => {
+                            warned = true;
+                            tracing::warn!("network path MTU too small for video datagrams");
+                        }
+                        Err(quinn::SendDatagramError::ConnectionLost(e)) => bail!("connection lost: {e}"),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        match source.next_frame(Duration::from_millis(100))? {
+            Some(f) => {
+                frame = f;
+                fresh = true;
+            }
+            None => fresh = false,
+        }
+    }
+    Ok(())
+}
+
+pub fn on_keyframe_request(s: &PeerSession) {
+    if let Some(h) = s.host.lock().unwrap().as_ref() {
+        h.keyframe.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Simple adaptive bitrate: back off by a quarter on loss, creep up otherwise.
+pub fn on_stats(s: &PeerSession, lost: u32) {
+    if let Some(h) = s.host.lock().unwrap().as_ref() {
+        let cur = h.bitrate.load(Ordering::SeqCst);
+        let next = if lost > 0 { cur * 3 / 4 } else { cur + cur / 10 };
+        h.bitrate.store(next.clamp(500_000, h.max_bitrate), Ordering::SeqCst);
+    }
+}
+
+pub fn stop_hosting_session(_inner: &Arc<Inner>, s: &PeerSession, why: &str) {
+    if let Some(h) = s.host.lock().unwrap().as_ref() {
+        tracing::info!("stopping screen sharing: {why}");
+        h.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn stop_hosting(inner: &Arc<Inner>, peer_id: &str, why: &str) {
+    if let Some(s) = inner.session(peer_id) {
+        stop_hosting_session(inner, &s, why);
+    }
+}
