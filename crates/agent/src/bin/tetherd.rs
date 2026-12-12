@@ -78,7 +78,7 @@ async fn run(args: Vec<String>) -> Result<()> {
     }
     let agent = Agent::start(cfg).await?;
     println!("Tether {} listening on {}", agent.device_id(), agent.local_addr()?);
-    println!("commands: peers | open-pairing | pair <id|addr> <code> | connect <addr> | send <peer> <path> | view <peer> | lock <peer> | wake <peer> | quit");
+    println!("commands: peers | open-pairing | pair <id|addr> <code> | connect <addr> | send <peer> <path> | view <peer> | stop <peer> | allow <peer> remote|system|kvm-left|kvm-right | lock <peer> | wake <peer> | quit");
 
     let mut events = agent.subscribe();
     tokio::spawn(async move {
@@ -109,6 +109,23 @@ async fn run(args: Vec<String>) -> Result<()> {
                     agent.send_files(peer, vec![PathBuf::from(path)])?;
                 }
                 ["view", peer] => agent.start_remote(peer, None).await?,
+                ["stop", peer] => agent.stop_remote(peer),
+                ["allow", peer, what] => {
+                    let mut p = agent
+                        .peers()
+                        .into_iter()
+                        .find(|p| p.id == *peer)
+                        .and_then(|p| p.permissions)
+                        .context("not paired")?;
+                    match *what {
+                        "remote" => p.remote_control = tether_net::RemotePolicy::AlwaysAllow,
+                        "system" => p.system_actions = true,
+                        "kvm-left" => (p.kvm, p.kvm_edge) = (true, Some(tether_proto::Edge::Left)),
+                        "kvm-right" => (p.kvm, p.kvm_edge) = (true, Some(tether_proto::Edge::Right)),
+                        _ => anyhow::bail!("allow <peer> remote|system|kvm-left|kvm-right"),
+                    }
+                    agent.set_permissions(peer, p)?;
+                }
                 ["lock", peer] => agent.system_action(peer, SystemAction::Lock).await?,
                 ["wake", peer] => agent.wake(peer).await?,
                 ["quit"] => std::process::exit(0),

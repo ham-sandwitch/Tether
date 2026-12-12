@@ -1,0 +1,472 @@
+// Tether UI. Talks to the Rust side through Tauri commands and the "agent" event.
+"use strict";
+
+const T = window.__TAURI__;
+const invoke = T.core.invoke;
+const $ = (s, el = document) => el.querySelector(s);
+
+const OS_NAMES = { Windows: "Windows", MacOs: "macOS", Linux: "Linux", Other: "" };
+const state = { peers: [], settings: null, transfers: new Map(), hosting: new Map(), pending: new Map() };
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else if (v === true) el.setAttribute(k, "");
+    else if (v !== false && v != null) el.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c != null) el.append(c instanceof Node ? c : document.createTextNode(c));
+  return el;
+}
+
+let toastTimer;
+function toast(msg, ms = 3500) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), ms);
+}
+
+async function call(cmd, args, okMsg) {
+  try {
+    const r = await invoke(cmd, args);
+    if (okMsg) toast(okMsg);
+    return r;
+  } catch (e) {
+    toast(String(e), 6000);
+    throw e;
+  }
+}
+
+function fmtBytes(n) {
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+
+// ---------------------------------------------------------------- tabs
+document.querySelectorAll(".tab").forEach((b) =>
+  b.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${b.dataset.tab}`));
+    if (b.dataset.tab === "settings") renderPermissions();
+  }),
+);
+
+// ---------------------------------------------------------------- state
+async function refresh() {
+  const s = await invoke("get_state");
+  state.peers = s.peers;
+  state.settings = s.settings;
+  state.os = s.os;
+  $("#me").textContent = `${s.settings.device_name} · ${OS_NAMES[s.os] || ""}`;
+  $("#addr").textContent = `This computer's address: ${s.address} · ID ${s.device_id}`;
+  renderPeers();
+  fillSettings();
+}
+
+function permToggle(peer, key, label) {
+  const input = h("input", { type: "checkbox" });
+  input.checked = !!peer.permissions[key];
+  input.addEventListener("change", () => updatePerms(peer, { [key]: input.checked }));
+  return h("label", {}, label, input);
+}
+
+async function updatePerms(peer, patch) {
+  const perms = { ...peer.permissions, ...patch };
+  await call("set_permissions", { peerId: peer.id, permissions: perms });
+}
+
+function remoteSelect(peer) {
+  const sel = h("select", {},
+    h("option", { value: "Ask" }, "Ask me"),
+    h("option", { value: "AlwaysAllow" }, "Always allow"),
+    h("option", { value: "Deny" }, "Never"));
+  sel.value = peer.permissions.remote_control;
+  sel.addEventListener("change", () => updatePerms(peer, { remote_control: sel.value }));
+  return h("label", {}, "May view & control this computer", sel);
+}
+
+function edgeSelect(peer) {
+  const sel = h("select", {},
+    h("option", { value: "" }, "Off"),
+    h("option", { value: "Left" }, "Left of this screen"),
+    h("option", { value: "Right" }, "Right of this screen"),
+    h("option", { value: "Top" }, "Above this screen"),
+    h("option", { value: "Bottom" }, "Below this screen"));
+  sel.value = peer.permissions.kvm && peer.permissions.kvm_edge ? peer.permissions.kvm_edge : "";
+  sel.addEventListener("change", () =>
+    updatePerms(peer, { kvm: sel.value !== "", kvm_edge: sel.value || null }));
+  return h("label", {}, "Share keyboard & mouse (device sits…)", sel);
+}
+
+function peerCard(p) {
+  const online = p.online;
+  const status = state.pending.get(p.id) || "";
+  const actions = h("div", { class: "actions" });
+  if (p.viewing) {
+    actions.append(h("button", { onclick: () => call("stop_remote", { peerId: p.id }) }, "Stop viewing"));
+  } else {
+    actions.append(h("button", {
+      class: "primary", disabled: !online,
+      onclick: async () => {
+        state.pending.set(p.id, "Waiting for the other computer to accept…");
+        renderPeers();
+        try { await call("start_remote", { peerId: p.id, display: null }); }
+        catch { state.pending.delete(p.id); renderPeers(); }
+      },
+    }, "View screen"));
+  }
+  actions.append(
+    h("button", { disabled: !online, onclick: () => pickAndSend(p) }, "Send files"),
+    h("button", { disabled: !online, onclick: () => call("system_action", { peerId: p.id, action: "Lock" }) }, "Lock"),
+    h("button", { disabled: !online, onclick: () => call("system_action", { peerId: p.id, action: "Sleep" }) }, "Sleep"),
+  );
+  if (!online && p.can_wake) {
+    actions.append(h("button", { onclick: () => call("wake", { peerId: p.id }, `Wake signal sent to ${p.name}`) }, "Wake"));
+  }
+
+  const more = h("details", {},
+    h("summary", {}, "What this device may do"),
+    h("div", { class: "toggles" },
+      remoteSelect(p),
+      permToggle(p, "clipboard", "Sync clipboard"),
+      permToggle(p, "notifications", "Sync notifications"),
+      permToggle(p, "files", "Accept files from it"),
+      permToggle(p, "system_actions", "May lock / sleep / restart this computer"),
+      edgeSelect(p),
+      permToggle(p, "swap_ctrl_meta", "Swap Ctrl and ⌘/Win when I control it"),
+      h("div", { class: "row" },
+        h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Restart") }, "Restart it"),
+        h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Shutdown") }, "Shut it down"),
+        h("button", { class: "small danger", onclick: () => unpair(p) }, "Unpair")),
+    ));
+
+  const card = h("div", { class: "card", "data-peer": p.id },
+    h("div", { class: "card-head" },
+      h("span", { class: `dot ${online ? "on" : ""}` }),
+      h("div", { class: "grow" },
+        h("div", { class: "card-title" }, p.name),
+        h("div", { class: "small muted" },
+          [OS_NAMES[p.os], p.kvm_active ? "Keyboard & mouse linked" : online ? "Connected" : "Offline"].filter(Boolean).join(" · ")))),
+    status ? h("div", { class: "status" }, status) : null,
+    actions,
+    more);
+  return card;
+}
+
+function renderPeers() {
+  const paired = state.peers.filter((p) => p.paired);
+  const nearby = state.peers.filter((p) => !p.paired);
+  // Keep open <details> open across re-renders.
+  const open = new Set([...document.querySelectorAll(".card[open-details], .card details[open]")]
+    .map((d) => d.closest(".card")?.dataset.peer));
+  const box = $("#paired");
+  box.replaceChildren(...paired.map(peerCard));
+  box.querySelectorAll(".card").forEach((c) => { if (open.has(c.dataset.peer)) c.querySelector("details").open = true; });
+  $("#no-paired").classList.toggle("hidden", paired.length > 0);
+
+  $("#nearby").replaceChildren(...nearby.map((p) =>
+    h("div", { class: "item" },
+      h("div", { class: "grow" }, h("div", { class: "name" }, p.name), h("div", { class: "small muted" }, OS_NAMES[p.os] || "")),
+      h("button", { onclick: () => askCode(p) }, "Pair"))));
+  $("#no-nearby").classList.toggle("hidden", nearby.length > 0);
+}
+
+async function confirmAction(p, action) {
+  const verb = action === "Restart" ? "restart" : "shut down";
+  if (confirm(`Really ${verb} ${p.name}? Unsaved work there may be lost.`)) {
+    await call("system_action", { peerId: p.id, action });
+  }
+}
+
+async function unpair(p) {
+  if (confirm(`Unpair ${p.name}? You'll need a new pairing code to connect again.`)) {
+    await call("unpair", { peerId: p.id });
+    refresh();
+  }
+}
+
+// ---------------------------------------------------------------- pairing
+let pairTimer;
+$("#btn-pair").addEventListener("click", openPairing);
+async function openPairing() {
+  const code = await call("open_pairing");
+  showCode(code, 120);
+}
+function showCode(code, secs) {
+  $("#pair-code").textContent = `${code.slice(0, 3)} ${code.slice(3)}`;
+  const dlg = $("#dlg-pair");
+  if (!dlg.open) dlg.showModal();
+  const until = Date.now() + secs * 1000;
+  clearInterval(pairTimer);
+  const tick = () => {
+    const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+    $("#pair-timer").textContent = left ? `Code expires in ${left}s` : "Code expired";
+    if (!left) clearInterval(pairTimer);
+  };
+  tick();
+  pairTimer = setInterval(tick, 1000);
+}
+$("#pair-close").addEventListener("click", () => { invoke("close_pairing"); $("#dlg-pair").close(); });
+
+let codeTarget = null;
+function askCode(p) {
+  codeTarget = p;
+  $("#code-title").textContent = `Pair with ${p.name}`;
+  $("#code-input").value = "";
+  $("#code-error").textContent = "";
+  $("#dlg-code").showModal();
+  $("#code-input").focus();
+}
+$("#code-cancel").addEventListener("click", () => $("#dlg-code").close());
+$("#code-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const code = $("#code-input").value.replace(/\D/g, "");
+  if (code.length !== 6) { $("#code-error").textContent = "The code has 6 digits."; return; }
+  $("#code-ok").disabled = true;
+  try {
+    const name = await invoke("pair", { target: codeTarget.id, code });
+    $("#dlg-code").close();
+    toast(`Paired with ${name}`);
+    refresh();
+  } catch (err) {
+    $("#code-error").textContent = String(err);
+  } finally {
+    $("#code-ok").disabled = false;
+  }
+});
+
+$("#btn-manual").addEventListener("click", () => {
+  $("#manual-error").textContent = "";
+  $("#dlg-manual").showModal();
+});
+$("#manual-cancel").addEventListener("click", () => $("#dlg-manual").close());
+$("#manual-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const addr = $("#manual-addr").value.trim();
+  const code = $("#manual-code").value.replace(/\D/g, "");
+  try {
+    if (code) await invoke("pair", { target: addr, code });
+    else await invoke("connect", { addr });
+    $("#dlg-manual").close();
+    toast("Connected");
+    refresh();
+  } catch (err) {
+    $("#manual-error").textContent = String(err);
+  }
+});
+
+// ---------------------------------------------------------------- files
+async function pickAndSend(p) {
+  const dialog = T.dialog;
+  const opts = { multiple: true, title: `Send files to ${p.name}` };
+  const picked = dialog ? await dialog.open(opts) : await invoke("plugin:dialog|open", { options: opts });
+  const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+  if (paths.length) sendPaths(p, paths);
+}
+
+async function sendPaths(p, paths) {
+  await call("send_files", { peerId: p.id, paths }, `Sending ${paths.length} file${paths.length > 1 ? "s" : ""} to ${p.name}`);
+}
+
+// Drag files onto a device card to send them.
+(async () => {
+  const wv = T.webview?.getCurrentWebview?.();
+  if (!wv) return;
+  const cardAt = (pos) => {
+    const r = window.devicePixelRatio || 1;
+    return document.elementFromPoint(pos.x / r, pos.y / r)?.closest(".card");
+  };
+  const clear = () => document.querySelectorAll(".card.drop").forEach((c) => c.classList.remove("drop"));
+  await wv.onDragDropEvent((e) => {
+    const { type, position, paths } = e.payload;
+    clear();
+    if (type === "over" || type === "enter") cardAt(position)?.classList.add("drop");
+    if (type === "drop") {
+      const card = cardAt(position);
+      const peer = card && state.peers.find((p) => p.id === card.dataset.peer);
+      if (peer && peer.online) sendPaths(peer, paths);
+      else if (peer) toast(`${peer.name} is offline`);
+    }
+  });
+})();
+
+function renderTransfers() {
+  const items = [...state.transfers.values()].reverse();
+  $("#transfers").replaceChildren(...items.map((t) => {
+    const pct = t.total ? Math.round((t.done / t.total) * 100) : 0;
+    const peer = state.peers.find((p) => p.id === t.peer_id)?.name || "device";
+    const status = t.error ? h("span", { class: "bad small" }, t.error)
+      : t.finished ? h("span", { class: "ok small" }, "Done")
+      : h("span", { class: "small muted" }, `${fmtBytes(t.done)} of ${fmtBytes(t.total)}`);
+    const row = h("div", { class: "item" },
+      h("div", { class: "grow" },
+        h("div", { class: "name" }, `${t.incoming ? "From" : "To"} ${peer}: ${t.name}`),
+        t.finished ? null : h("div", { class: "bar" }, h("div", { style: `width:${pct}%` }))),
+      status);
+    if (t.finished && t.incoming && t.path && T.opener) {
+      row.append(h("button", { class: "small", onclick: () => T.opener.revealItemInDir(t.path) }, "Show"));
+    }
+    return row;
+  }));
+  $("#no-transfers").classList.toggle("hidden", items.length > 0);
+}
+$("#btn-open-downloads").addEventListener("click", () => T.opener?.openPath(state.settings.download_dir));
+
+// ---------------------------------------------------------------- banners
+function renderBanners() {
+  const box = $("#banners");
+  box.replaceChildren();
+  for (const [peerId, name] of state.hosting) {
+    box.append(h("div", { class: "banner" },
+      h("span", {}, `🖥 ${name} is viewing and controlling this computer.`),
+      h("button", { onclick: () => call("stop_hosting", { peerId }) }, "Stop sharing")));
+  }
+  if (state.notifyWarning) {
+    const { status, detail } = state.notifyWarning;
+    box.append(h("div", { class: "banner info" },
+      h("span", { class: "small" }, `Notification sync: ${detail || status}`),
+      h("button", { class: "small ghost", onclick: () => { state.notifyWarning = null; renderBanners(); } }, "Dismiss")));
+  }
+}
+
+// ---------------------------------------------------------------- remote requests
+let remoteQueue = [];
+function nextRemote() {
+  const dlg = $("#dlg-remote");
+  if (dlg.open || !remoteQueue.length) return;
+  const r = remoteQueue[0];
+  $("#remote-name").textContent = r.name;
+  dlg.showModal();
+}
+function answerRemote(accept) {
+  const r = remoteQueue.shift();
+  $("#dlg-remote").close();
+  if (r) invoke("answer_remote", { requestId: r.request_id, accept });
+  nextRemote();
+}
+$("#remote-allow").addEventListener("click", () => answerRemote(true));
+$("#remote-deny").addEventListener("click", () => answerRemote(false));
+
+// ---------------------------------------------------------------- settings
+function fillSettings() {
+  const f = $("#settings");
+  if (document.activeElement && f.contains(document.activeElement)) return;
+  const s = state.settings;
+  f.device_name.value = s.device_name;
+  f.download_dir.value = s.download_dir;
+  f.remote_fps.value = String(s.remote_fps);
+  f.muted_apps.value = s.muted_apps.join("\n");
+}
+$("#settings").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const settings = {
+    device_name: f.device_name.value.trim(),
+    download_dir: f.download_dir.value.trim(),
+    remote_fps: Number(f.remote_fps.value),
+    muted_apps: f.muted_apps.value.split("\n").map((s) => s.trim()).filter(Boolean),
+  };
+  await call("save_settings", { settings });
+  $("#saved").textContent = "Saved. Other devices see the new name after reconnecting.";
+  refresh();
+});
+(async () => {
+  const a = T.autostart;
+  if (!a) return $("#autostart").closest("label").classList.add("hidden");
+  $("#autostart").checked = await a.isEnabled();
+  $("#autostart").addEventListener("change", (e) => (e.target.checked ? a.enable() : a.disable()));
+})();
+
+async function renderPermissions() {
+  const s = await invoke("permission_status");
+  const row = (label, ok, pane, hint) =>
+    h("div", { class: "item" },
+      h("div", { class: "grow" }, h("div", {}, label), h("div", { class: "small muted" }, hint)),
+      ok ? h("span", { class: "ok small" }, "Allowed")
+        : h("button", { class: "small", onclick: () => call("open_privacy_settings", { pane }) }, "Open settings"));
+  const mac = state.os === "MacOs";
+  const rows = [];
+  if (mac) {
+    rows.push(
+      row("Screen recording", s.screen_recording, "screen", "Lets other devices see this screen."),
+      row("Accessibility", s.accessibility, "accessibility", "Lets other devices control this computer, and the shared keyboard & mouse."));
+  }
+  if (state.notifyWarning) {
+    rows.push(row(mac ? "Full Disk Access (notifications)" : "Notification access", false, mac ? "files" : "notifications",
+      state.notifyWarning.detail || ""));
+  }
+  if (!rows.length) rows.push(h("p", { class: "muted small" }, "Nothing else is needed on this computer."));
+  $("#perms").replaceChildren(...rows);
+}
+
+// ---------------------------------------------------------------- events
+T.event.listen("ui", (e) => { if (e.payload === "open-pairing") openPairing(); });
+T.event.listen("agent", ({ payload: ev }) => {
+  switch (ev.type) {
+    case "peers_changed":
+      refresh();
+      break;
+    case "pairing_code":
+      showCode(ev.code, ev.expires_in_secs);
+      break;
+    case "pairing_closed":
+      $("#dlg-pair").close();
+      break;
+    case "paired":
+      toast(`Paired with ${ev.name}`);
+      refresh();
+      break;
+    case "pairing_failed":
+      if ($("#dlg-pair").open) toast(`Pairing attempt failed: ${ev.reason}`);
+      break;
+    case "remote_request":
+      remoteQueue.push(ev);
+      nextRemote();
+      break;
+    case "hosting":
+      if (ev.active) state.hosting.set(ev.peer_id, ev.name);
+      else state.hosting.delete(ev.peer_id);
+      renderBanners();
+      break;
+    case "viewing":
+      state.pending.delete(ev.peer_id);
+      if (!ev.active && ev.reason && ev.reason !== "stopped" && ev.reason !== "viewer window closed") toast(ev.reason);
+      refresh();
+      break;
+    case "file_progress": {
+      const t = state.transfers.get(ev.transfer_id) || {};
+      state.transfers.set(ev.transfer_id, { ...t, ...ev });
+      renderTransfers();
+      break;
+    }
+    case "file_finished": {
+      const t = state.transfers.get(ev.transfer_id) || { done: 0, total: 0 };
+      state.transfers.set(ev.transfer_id, { ...t, ...ev, finished: true });
+      renderTransfers();
+      if (ev.error) toast(`${ev.name}: ${ev.error}`, 6000);
+      else if (ev.incoming) toast(`Received ${ev.name}`);
+      break;
+    }
+    case "notifications_status":
+      state.notifyWarning = ev.status === "running" ? null : ev;
+      renderBanners();
+      break;
+    case "system_action_result":
+      if (!ev.ok) toast(ev.error || "The other computer refused", 6000);
+      break;
+    case "kvm":
+      refresh();
+      break;
+    case "error":
+      toast(ev.message, 6000);
+      break;
+  }
+});
+
+refresh();
+renderTransfers();

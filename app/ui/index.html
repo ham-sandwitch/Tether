@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tether</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icon.png" alt="" class="logo" />
+      <div>
+        <h1>Tether</h1>
+        <div class="muted small" id="me"></div>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="devices" role="tab">Devices</button>
+      <button class="tab" data-tab="transfers" role="tab">Transfers</button>
+      <button class="tab" data-tab="settings" role="tab">Settings</button>
+    </nav>
+  </header>
+
+  <div id="banners"></div>
+
+  <main>
+    <section id="tab-devices" class="panel">
+      <div class="section-head">
+        <h2>Your devices</h2>
+        <button class="primary" id="btn-pair">Pair a new device</button>
+      </div>
+      <div id="paired" class="cards"></div>
+      <p id="no-paired" class="empty">No paired devices yet. Install Tether on your other computer, then choose <b>Pair a new device</b> on one of them.</p>
+
+      <div class="section-head">
+        <h2>Nearby</h2>
+        <button class="ghost small" id="btn-manual">Connect by address…</button>
+      </div>
+      <div id="nearby" class="list"></div>
+      <p id="no-nearby" class="empty small">Looking for other computers running Tether on this network…</p>
+    </section>
+
+    <section id="tab-transfers" class="panel hidden">
+      <div class="section-head">
+        <h2>Transfers</h2>
+        <button class="ghost small" id="btn-open-downloads">Open download folder</button>
+      </div>
+      <div id="transfers" class="list"></div>
+      <p id="no-transfers" class="empty">Drop files on a device card to send them.</p>
+    </section>
+
+    <section id="tab-settings" class="panel hidden">
+      <h2>This computer</h2>
+      <form id="settings" class="form">
+        <label>Name other devices see
+          <input name="device_name" required maxlength="64" />
+        </label>
+        <label>Save received files to
+          <input name="download_dir" required />
+        </label>
+        <label>Remote desktop frame rate
+          <select name="remote_fps">
+            <option value="15">15 fps (saves bandwidth)</option>
+            <option value="30">30 fps</option>
+            <option value="60">60 fps</option>
+          </select>
+        </label>
+        <label>Don't forward notifications from these apps (one per line)
+          <textarea name="muted_apps" rows="3" placeholder="Slack&#10;Mail"></textarea>
+        </label>
+        <label class="check"><input type="checkbox" id="autostart" /> Start Tether when I log in</label>
+        <div class="row"><button class="primary" type="submit">Save</button><span id="saved" class="muted small"></span></div>
+      </form>
+
+      <h2>Permissions</h2>
+      <div id="perms" class="list"></div>
+      <p class="muted small" id="addr"></p>
+    </section>
+  </main>
+
+  <!-- Pairing dialog -->
+  <dialog id="dlg-pair">
+    <h3>Pair a new device</h3>
+    <p>On your other computer, open Tether, find this computer under <b>Nearby</b>, choose <b>Pair</b>, and type this code:</p>
+    <div class="code" id="pair-code">––– –––</div>
+    <p class="muted small" id="pair-timer"></p>
+    <div class="row end"><button id="pair-close">Close</button></div>
+  </dialog>
+
+  <!-- Enter code dialog -->
+  <dialog id="dlg-code">
+    <form method="dialog" id="code-form">
+      <h3 id="code-title">Pair</h3>
+      <p>Type the 6-digit code shown on the other computer.</p>
+      <input id="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="123456" class="code-input" />
+      <p class="error small" id="code-error"></p>
+      <div class="row end">
+        <button value="cancel" type="button" id="code-cancel">Cancel</button>
+        <button class="primary" type="submit" id="code-ok">Pair</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Remote request dialog -->
+  <dialog id="dlg-remote">
+    <h3>Screen sharing request</h3>
+    <p><b id="remote-name"></b> wants to view and control this computer.</p>
+    <p class="muted small">You can stop sharing at any time from the banner or the tray icon.</p>
+    <div class="row end">
+      <button id="remote-deny">Decline</button>
+      <button class="primary" id="remote-allow">Allow</button>
+    </div>
+  </dialog>
+
+  <!-- Manual connect dialog -->
+  <dialog id="dlg-manual">
+    <form method="dialog" id="manual-form">
+      <h3>Connect by address</h3>
+      <p class="small">If devices can't see each other (for example on a network that blocks discovery), enter the other computer's address as shown in its Settings tab.</p>
+      <input id="manual-addr" placeholder="192.168.1.20:47800" />
+      <input id="manual-code" placeholder="Pairing code (only if not paired yet)" inputmode="numeric" maxlength="7" />
+      <p class="error small" id="manual-error"></p>
+      <div class="row end">
+        <button type="button" id="manual-cancel">Cancel</button>
+        <button class="primary" type="submit">Connect</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
