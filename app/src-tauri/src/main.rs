@@ -632,6 +632,14 @@ fn main() {
             allow_firewall,
             log_path,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tether");
+        .build(tauri::generate_context!())
+        .expect("error while running Tether")
+        .run(|_app, _event| {
+            // Opening Tether again while it runs (Dock icon, Finder,
+            // Spotlight): bring back the window that closing only hid.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main(_app);
+            }
+        });
 }
