@@ -504,7 +504,7 @@ fn host_loop(
     });
     s.send(Control::RemoteAccepted { session: session_id, width: w, height: h })?;
     // Sound goes with the picture, for as long as this loop runs.
-    let _audio = inner.settings.lock().unwrap().share_audio.then(|| share_audio(inner, s)).flatten();
+    let _audio = (inner.backends.audio && inner.settings.lock().unwrap().share_audio).then(|| share_audio(inner, s)).flatten();
     inner.emit(AgentEvent::Hosting { peer_id: s.peer_id.clone(), name: s.name(), active: true });
     inner.emit(AgentEvent::PeersChanged);
     let mut current = source.info().id;
@@ -640,38 +640,63 @@ pub fn on_privacy(s: &Arc<PeerSession>, on: bool) {
     }
 }
 
-/// Start sending this computer's sound to the viewer; stops when the
-/// returned capture is dropped.
-fn share_audio(inner: &Arc<Inner>, s: &Arc<PeerSession>) -> Option<tether_audio::Capture> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<tether_audio::Block>(32);
-    let capture = match tether_audio::start_capture(move |b| {
-        // Drop sound rather than build up delay if the network falls behind.
-        let _ = tx.try_send(b);
-    }) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::info!("not sharing sound: {e:#}");
-            return None;
-        }
-    };
-    let conn = s.conn.clone();
-    inner.rt.spawn(async move {
-        let Ok(mut w) = tether_net::transport::open_uni(&conn, tether_proto::StreamKind::Audio).await else { return };
-        while let Some(b) = rx.recv().await {
-            let p = tether_proto::AudioPacket { rate: b.rate, channels: b.channels, samples: b.samples };
-            if write_frame(&mut w, &p).await.is_err() {
+/// Sends this computer's sound to the viewer until dropped.
+struct AudioShare {
+    capture: Arc<Mutex<Option<tether_audio::Capture>>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for AudioShare {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        *self.capture.lock().unwrap() = None;
+    }
+}
+
+/// Start sending this computer's sound to the viewer. Capture starts on its
+/// own thread, so a slow start (or a permission prompt) never holds up the
+/// picture.
+fn share_audio(inner: &Arc<Inner>, s: &Arc<PeerSession>) -> Option<AudioShare> {
+    let share = AudioShare { capture: Arc::new(Mutex::new(None)), stopped: Arc::new(AtomicBool::new(false)) };
+    let (cell, stopped) = (share.capture.clone(), share.stopped.clone());
+    let (rt, conn) = (inner.rt.clone(), s.conn.clone());
+    std::thread::Builder::new()
+        .name("tether-audio-share".into())
+        .spawn(move || {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<tether_audio::Block>(32);
+            let capture = match tether_audio::start_capture(move |b| {
+                // Drop sound rather than build up delay if the network falls behind.
+                let _ = tx.try_send(b);
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::info!("not sharing sound: {e:#}");
+                    return;
+                }
+            };
+            if stopped.load(Ordering::SeqCst) {
                 return;
             }
-        }
-        let _ = w.finish();
-    });
-    Some(capture)
+            *cell.lock().unwrap() = Some(capture);
+            rt.spawn(async move {
+                let Ok(mut w) = tether_net::transport::open_uni(&conn, tether_proto::StreamKind::Audio).await else { return };
+                while let Some(b) = rx.recv().await {
+                    let p = tether_proto::AudioPacket { rate: b.rate, channels: b.channels, samples: b.samples };
+                    if write_frame(&mut w, &p).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = w.finish();
+            });
+        })
+        .ok()?;
+    Some(share)
 }
 
 /// Play sound the host sends while we view it.
 pub async fn play_audio(inner: &Arc<Inner>, s: &Arc<PeerSession>, mut r: quinn::RecvStream) {
     let viewing = s.view.lock().unwrap().is_some();
-    if !viewing || !inner.settings.lock().unwrap().play_remote_audio {
+    if !viewing || !inner.backends.audio || !inner.settings.lock().unwrap().play_remote_audio {
         return;
     }
     let player = match tokio::task::spawn_blocking(tether_audio::Player::new).await {

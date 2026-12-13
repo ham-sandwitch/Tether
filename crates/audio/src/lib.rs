@@ -208,7 +208,8 @@ mod imp {
                 }
             }
         })?;
-        ready_rx.recv()?.map_err(|e| anyhow::anyhow!("system audio capture: {e}"))?;
+        // Never hold up the caller for long (a permission prompt can block).
+        ready_rx.recv_timeout(std::time::Duration::from_secs(3)).map_err(|_| anyhow::anyhow!("system audio capture didn't start"))?.map_err(|e| anyhow::anyhow!("system audio capture: {e}"))?;
         Ok(Capture { _stop: stop_tx })
     }
 
@@ -264,7 +265,7 @@ mod imp {
                 }
             }
         })?;
-        ready_rx.recv()?.map_err(|e| anyhow::anyhow!("audio playback: {e}"))?;
+        ready_rx.recv_timeout(std::time::Duration::from_secs(3)).map_err(|_| anyhow::anyhow!("audio playback didn't start"))?.map_err(|e| anyhow::anyhow!("audio playback: {e}"))?;
         Ok(stop_tx)
     }
 }
