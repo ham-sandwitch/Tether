@@ -368,16 +368,60 @@ pub fn chunk_frame(session: u32, frame: u32, keyframe: bool, data: &[u8]) -> Vec
         .collect()
 }
 
+/// Data chunks covered by one parity chunk. One chunk lost in each group
+/// can be rebuilt; the cost is one extra datagram per group (12.5%).
+pub const FEC_GROUP: usize = 8;
+
+/// Parity chunks for `chunks` (from [`chunk_frame`]): one per
+/// [`FEC_GROUP`] data chunks, numbered from `count` up, so viewers that
+/// don't know about them ignore them as out of range. Each holds the XOR of
+/// its group's lengths (2 bytes) and then of their bytes.
+pub fn parity_chunks(chunks: &[VideoChunk]) -> Vec<VideoChunk> {
+    let Some(first) = chunks.first() else { return vec![] };
+    let count = first.count as usize;
+    if count < 2 {
+        return vec![];
+    }
+    let groups = count.div_ceil(FEC_GROUP);
+    if count + groups > u16::MAX as usize {
+        return vec![];
+    }
+    (0..groups)
+        .map(|g| {
+            let members = &chunks[g * FEC_GROUP..((g + 1) * FEC_GROUP).min(chunks.len())];
+            let longest = members.iter().map(|c| c.data.len()).max().unwrap_or(0);
+            let mut data = vec![0u8; 2 + longest];
+            for c in members {
+                let len = (c.data.len() as u16).to_be_bytes();
+                data[0] ^= len[0];
+                data[1] ^= len[1];
+                for (d, b) in data[2..].iter_mut().zip(&c.data) {
+                    *d ^= b;
+                }
+            }
+            VideoChunk { session: first.session, frame: first.frame, index: (count + g) as u16, count: first.count, keyframe: first.keyframe, data }
+        })
+        .collect()
+}
+
 /// Reassembles [`VideoChunk`]s into whole frames, dropping frames that are
-/// superseded before they complete.
-/// Frame number, keyframe flag, the chunks received so far, and how many.
-type PartialFrame = (u32, bool, Vec<Option<Vec<u8>>>, usize);
+/// superseded before they complete, and rebuilding a lost chunk from its
+/// group's parity chunk when it can.
+struct PartialFrame {
+    frame: u32,
+    key: bool,
+    parts: Vec<Option<Vec<u8>>>,
+    filled: usize,
+    parity: Vec<Option<Vec<u8>>>,
+}
 
 #[derive(Default)]
 pub struct FrameAssembler {
     current: Option<PartialFrame>,
     /// Frames that were started but never completed.
     pub lost: u32,
+    /// Chunks rebuilt from parity.
+    pub recovered: u32,
     last_complete: Option<u32>,
 }
 
@@ -389,31 +433,74 @@ impl FrameAssembler {
                 return None; // late chunk of an old frame
             }
         }
-        match &mut self.current {
-            Some((f, _, _, _)) if *f == c.frame => {}
-            Some((f, _, _, _)) if *f > c.frame => return None,
+        match &self.current {
+            Some(p) if p.frame == c.frame => {}
+            Some(p) if p.frame > c.frame => return None,
             _ => {
                 if self.current.is_some() {
                     self.lost += 1;
                 }
-                self.current = Some((c.frame, c.keyframe, vec![None; c.count as usize], 0));
+                let n = c.count as usize;
+                self.current = Some(PartialFrame { frame: c.frame, key: c.keyframe, parts: vec![None; n], filled: 0, parity: vec![None; n.div_ceil(FEC_GROUP)] });
             }
         }
-        let (frame, key, parts, filled) = self.current.as_mut().unwrap();
+        let p = self.current.as_mut().unwrap();
         let idx = c.index as usize;
-        if idx >= parts.len() || parts[idx].is_some() {
-            return None;
+        let n = p.parts.len();
+        if idx >= n {
+            // A parity chunk.
+            let g = idx - n;
+            if g >= p.parity.len() || p.parity[g].is_some() {
+                return None;
+            }
+            p.parity[g] = Some(c.data);
+            if Self::repair(p, g) {
+                self.recovered += 1;
+            }
+        } else {
+            if p.parts[idx].is_some() {
+                return None;
+            }
+            p.parts[idx] = Some(c.data);
+            p.filled += 1;
+            if p.filled < n && Self::repair(p, idx / FEC_GROUP) {
+                self.recovered += 1;
+            }
         }
-        parts[idx] = Some(c.data);
-        *filled += 1;
-        if *filled == parts.len() {
-            let (frame, key) = (*frame, *key);
-            let bytes = std::mem::take(parts).into_iter().flatten().flatten().collect();
-            self.current = None;
-            self.last_complete = Some(frame);
-            return Some((frame, key, bytes));
+        if p.filled == n {
+            let p = self.current.take().unwrap();
+            let bytes = p.parts.into_iter().flatten().flatten().collect();
+            self.last_complete = Some(p.frame);
+            return Some((p.frame, p.key, bytes));
         }
         None
+    }
+
+    /// Rebuild group `g`'s one missing chunk from its parity, if possible.
+    fn repair(p: &mut PartialFrame, g: usize) -> bool {
+        let Some(Some(parity)) = p.parity.get(g) else { return false };
+        let range = g * FEC_GROUP..((g + 1) * FEC_GROUP).min(p.parts.len());
+        let missing: Vec<usize> = range.clone().filter(|&i| p.parts[i].is_none()).collect();
+        if missing.len() != 1 || parity.len() < 2 {
+            return false;
+        }
+        let mut len = u16::from_be_bytes([parity[0], parity[1]]);
+        let mut data = parity[2..].to_vec();
+        for i in range {
+            if let Some(d) = &p.parts[i] {
+                len ^= d.len() as u16;
+                for (x, b) in data.iter_mut().zip(d) {
+                    *x ^= b;
+                }
+            }
+        }
+        if len as usize > data.len() {
+            return false;
+        }
+        data.truncate(len as usize);
+        p.parts[missing[0]] = Some(data);
+        p.filled += 1;
+        true
     }
 }
 
@@ -483,5 +570,55 @@ mod tests {
         assert_eq!(a.lost, 1);
         // late chunk from frame 1 is ignored
         assert!(a.push(f1[1].clone()).is_none());
+    }
+
+    #[test]
+    fn parity_rebuilds_one_lost_chunk_per_group() {
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+        let chunks = chunk_frame(1, 5, false, &data);
+        let parity = parity_chunks(&chunks);
+        assert_eq!(parity.len(), chunks.len().div_ceil(FEC_GROUP));
+        for p in &parity {
+            assert!(encode(p).unwrap().len() <= 1200);
+        }
+        // Lose the second chunk and the last (short) one: different groups.
+        let last = chunks.len() - 1;
+        let mut a = FrameAssembler::default();
+        let mut out = None;
+        for (i, c) in chunks.iter().enumerate() {
+            if i != 1 && i != last {
+                out = a.push(c.clone()).or(out);
+            }
+        }
+        for p in &parity {
+            out = a.push(p.clone()).or(out);
+        }
+        assert_eq!(out, Some((5, false, data)));
+        assert_eq!(a.recovered, 2);
+        assert_eq!(a.lost, 0);
+    }
+
+    #[test]
+    fn two_losses_in_one_group_still_lose_the_frame() {
+        let data = vec![9u8; 5000];
+        let chunks = chunk_frame(1, 1, true, &data);
+        let parity = parity_chunks(&chunks);
+        let mut a = FrameAssembler::default();
+        for c in chunks.iter().skip(2).chain(&parity) {
+            assert!(a.push(c.clone()).is_none());
+        }
+        assert!(a.push(chunk_frame(1, 2, false, &[1])[0].clone()).is_some());
+        assert_eq!(a.lost, 1);
+    }
+
+    #[test]
+    fn parity_arriving_first_still_works() {
+        let data: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        let chunks = chunk_frame(1, 1, true, &data);
+        let parity = parity_chunks(&chunks);
+        let mut a = FrameAssembler::default();
+        assert!(a.push(parity[0].clone()).is_none());
+        assert!(a.push(chunks[0].clone()).is_none());
+        assert_eq!(a.push(chunks[2].clone()), Some((1, true, data)));
     }
 }

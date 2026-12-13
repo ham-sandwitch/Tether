@@ -543,7 +543,9 @@ fn host_loop(
             let out = enc.encode(&img)?;
             if let Some(out) = out {
                 n = n.wrapping_add(1);
-                for c in chunk_frame(session_id, n, out.keyframe, &out.data) {
+                let chunks = chunk_frame(session_id, n, out.keyframe, &out.data);
+                let parity = tether_proto::parity_chunks(&chunks);
+                for c in chunks.into_iter().chain(parity) {
                     let bytes = bytes::Bytes::from(tether_proto::encode(&c)?);
                     match s.conn.send_datagram(bytes) {
                         Ok(()) => {}
