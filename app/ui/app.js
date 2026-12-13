@@ -405,13 +405,15 @@ function renderBanners() {
   }
   if (state.update) {
     const u = state.update;
-    box.append(h("div", { class: "banner info" },
-      h("span", {}, u.status || `Tether ${u.version} is available (you have ${u.current}).`),
-      u.installing ? "" : h("div", { class: "row" },
-        h("button", { class: "small primary", onclick: installUpdate }, u.failed ? "Try again" : "Install and restart"),
-        u.failed
-          ? h("button", { class: "small ghost", onclick: () => openRelease(u.url) }, "Download page")
-          : h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))));
+    box.append(h("div", { class: "banner info update" },
+      h("div", { class: "row wrap" },
+        h("span", { class: "grow" }, u.status || `Tether ${u.version} is available (you have ${u.current}).`),
+        u.installing ? "" : h("div", { class: "row" },
+          h("button", { class: "small primary", onclick: installUpdate }, u.failed ? "Try again" : "Install and restart"),
+          u.failed
+            ? h("button", { class: "small ghost", onclick: () => openRelease(u.url) }, "Download page")
+            : h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))),
+      whatsNew(u)));
   }
   if (state.firewallOk === false && !state.firewallDismissed) {
     box.append(h("div", { class: "banner info" },
@@ -674,6 +676,66 @@ function openRelease(url) {
   else invoke("plugin:opener|open_url", { url });
 }
 
+// Notes for every release newer than `current` (newest first), from the
+// release pages. Only the written notes, not the commit list below them.
+async function releaseNotes(current, latest) {
+  let releases = [latest];
+  try {
+    const r = await fetch(RELEASES_API.replace(/\/latest$/, "?per_page=15"), { cache: "no-store", headers: { Accept: "application/vnd.github+json" } });
+    if (r.ok) releases = await r.json();
+  } catch { /* the latest release's notes are enough */ }
+  return releases
+    .filter((r) => !r.draft && !r.prerelease)
+    .map((r) => ({ version: String(r.tag_name || "").replace(/^v/, ""), body: String(r.body || "").split("<details>")[0].trim() }))
+    .filter((r) => r.version && cmpVersion(r.version, current) > 0)
+    .sort((a, b) => cmpVersion(b.version, a.version));
+}
+
+// A small, safe subset of Markdown: "## " headings, "- " bullets, **bold**
+// and `code`. Built as DOM nodes, never as HTML.
+function inlineMd(text) {
+  const out = [];
+  const re = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(m[1] != null ? h("b", {}, m[1]) : h("code", {}, m[2]));
+    last = re.lastIndex;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+function renderMd(md) {
+  const box = h("div", { class: "notes" });
+  let list = null;
+  for (const raw of md.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) { list = null; continue; }
+    if (line.startsWith("- ") || line.startsWith("* ")) {
+      if (!list) { list = h("ul"); box.append(list); }
+      list.append(h("li", {}, inlineMd(line.slice(2))));
+    } else if (line.startsWith("#")) {
+      list = null;
+      box.append(h("div", { class: "notes-h" }, inlineMd(line.replace(/^#+\s*/, ""))));
+    } else {
+      list = null;
+      box.append(h("p", {}, inlineMd(line)));
+    }
+  }
+  return box;
+}
+function whatsNew(u) {
+  if (!u.notes?.length) return null;
+  const d = h("details", { class: "whats-new" }, h("summary", {}, "What's new"));
+  for (const n of u.notes) {
+    if (u.notes.length > 1) d.append(h("div", { class: "notes-h" }, `Tether ${n.version}`));
+    d.append(n.body ? renderMd(n.body) : h("p", { class: "muted" }, "No notes for this version."));
+  }
+  if (state.whatsNewOpen) d.open = true;
+  d.addEventListener("toggle", () => { state.whatsNewOpen = d.open; });
+  return d;
+}
+
 // Download, verify, install and restart, all inside the app (the updater
 // checks the download against the signing key built into Tether).
 async function installUpdate() {
@@ -717,7 +779,7 @@ async function checkForUpdate(manual) {
     if (version && cmpVersion(version, current) > 0) {
       status.textContent = `Version ${version} is available.`;
       if (manual || localStorage.getItem("skipVersion") !== version) {
-        state.update = { version, current, url: rel.html_url };
+        state.update = { version, current, url: rel.html_url, notes: await releaseNotes(current, rel) };
         renderBanners();
       }
     } else {

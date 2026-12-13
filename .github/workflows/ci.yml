@@ -27,6 +27,10 @@ jobs:
       # The workspace's default members are the library crates; the Tauri app
       # is built in the bundle job.
       - run: cargo test --locked
+      # Every version needs release notes (CHANGELOG.md) before it can ship.
+      - name: Release notes for this version
+        if: matrix.os == 'ubuntu-latest'
+        run: scripts/release-notes.sh section "$(jq -r .version app/src-tauri/tauri.conf.json)"
 
   bundle:
     name: Installer (${{ matrix.name }})
@@ -132,6 +136,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The release notes list every commit since the previous release.
+          fetch-depth: 0
       - name: Decide what to publish
         id: plan
         run: |
@@ -168,15 +175,17 @@ jobs:
           # version plus a signed download for each platform.
           ver=${TAG#v}
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          scripts/release-notes.sh section "$ver" > notes.md
+          scripts/release-notes.sh body "$ver" > body.md
           exe=$(find dist -name '*-setup.exe' | head -1)
           app=$(find dist -name '*.app.tar.gz' | head -1)
           if [ -n "$exe" ] && [ -f "$exe.sig" ] && [ -n "$app" ] && [ -f "$app.sig" ]; then
             mac="dist/Tether_${ver}_universal.app.tar.gz"
             mv "$app" "$mac"; mv "$app.sig" "$mac.sig"
-            jq -n --arg v "$ver" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            jq -n --arg v "$ver" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --rawfile notes notes.md \
               --arg win_url "$base/$(basename "$exe")" --rawfile win_sig "$exe.sig" \
               --arg mac_url "$base/$(basename "$mac")" --rawfile mac_sig "$mac.sig" \
-              '{version: $v, pub_date: $date, notes: "See the release page for what changed.",
+              '{version: $v, pub_date: $date, notes: $notes,
                 platforms: {
                   "windows-x86_64": {url: $win_url, signature: ($win_sig | rtrimstr("\n"))},
                   "darwin-aarch64": {url: $mac_url, signature: ($mac_sig | rtrimstr("\n"))},
@@ -191,6 +200,20 @@ jobs:
           # (which also creates the tag); then just attach the installers.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $files --clobber
+            gh release edit "$TAG" --notes-file body.md
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "Tether ${TAG#v}" --generate-notes $files
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "Tether ${TAG#v}" --notes-file body.md $files
           fi
+      # Keep every release page's notes in step with CHANGELOG.md (this also
+      # filled in the releases made before it existed).
+      - name: Sync release notes
+        run: |
+          for ver in $(scripts/release-notes.sh versions); do
+            if gh release view "v$ver" >/dev/null 2>&1; then
+              scripts/release-notes.sh body "$ver" > "body-$ver.md"
+              if [ "$(gh release view "v$ver" --json body --jq .body)" != "$(cat "body-$ver.md")" ]; then
+                gh release edit "v$ver" --notes-file "body-$ver.md"
+                echo "updated notes for v$ver"
+              fi
+            fi
+          done
