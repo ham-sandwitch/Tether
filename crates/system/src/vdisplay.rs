@@ -65,10 +65,11 @@ impl VirtualDisplay {
 }
 
 /// Keep a requested size within what a virtual screen and the encoder take:
-/// even numbers, 640×480 up to 3840×2400.
+/// even numbers, 800×600 up to 3840×2400. (macOS shows screens much smaller
+/// than that at half size.)
 pub fn clamp_size(width: u32, height: u32) -> (u32, u32) {
-    let w = width.clamp(640, 3840) & !1;
-    let h = height.clamp(480, 2400) & !1;
+    let w = width.clamp(800, 3840) & !1;
+    let h = height.clamp(600, 2400) & !1;
     (w, h)
 }
 
@@ -82,9 +83,34 @@ mod imp {
     use objc2_foundation::{NSArray, NSString};
     use std::ffi::{c_char, c_void};
     use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
 
     #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {}
+    extern "C" {
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGDisplayCopyAllDisplayModes(display: u32, options: *const c_void) -> *const c_void;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+        fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+        fn CGConfigureDisplayWithDisplayMode(config: *mut c_void, display: u32, mode: *const c_void, options: *const c_void) -> i32;
+        fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
+        fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
     extern "C" {
         fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut AnyObject;
     }
@@ -116,6 +142,60 @@ mod imp {
         // One serial queue for every display's callbacks, kept for good.
         static Q: OnceLock<usize> = OnceLock::new();
         *Q.get_or_init(|| unsafe { dispatch_queue_create(c"app.tether.vdisplay".as_ptr(), std::ptr::null()) as usize }) as *mut AnyObject
+    }
+
+    /// Whether the desktop on `id` is this size now.
+    fn is_size(id: u32, width: u32, height: u32) -> bool {
+        let b = unsafe { CGDisplayBounds(id) };
+        b.width as u32 == width && b.height as u32 == height
+    }
+
+    /// Switch to the `width`×`height` mode if macOS lists it yet. Lasts as
+    /// long as this process, like the screen itself.
+    fn pick_mode(id: u32, width: u32, height: u32) {
+        unsafe {
+            let modes = CGDisplayCopyAllDisplayModes(id, std::ptr::null());
+            if modes.is_null() {
+                return;
+            }
+            let mode = (0..CFArrayGetCount(modes))
+                .map(|i| CFArrayGetValueAtIndex(modes, i))
+                .find(|m| CGDisplayModeGetPixelWidth(*m) == width as usize && CGDisplayModeGetPixelHeight(*m) == height as usize);
+            let mut config = std::ptr::null_mut();
+            if let Some(mode) = mode {
+                if CGBeginDisplayConfiguration(&mut config) == 0 {
+                    if CGConfigureDisplayWithDisplayMode(config, id, mode, std::ptr::null()) == 0 {
+                        const FOR_APP_ONLY: u32 = 0;
+                        CGCompleteDisplayConfiguration(config, FOR_APP_ONLY);
+                    } else {
+                        CGCancelDisplayConfiguration(config);
+                    }
+                }
+            }
+            CFRelease(modes);
+        }
+    }
+
+    /// macOS offers a new mode but doesn't always use it: 2560×1440 and
+    /// 3840×2160 stay at 1920×1080 until asked. Wait for the mode to be
+    /// listed, switch to it, and check that it held. Needs the app's main
+    /// event loop to be running, or this process never sees the new modes.
+    fn switch_mode(id: u32, width: u32, height: u32) -> bool {
+        let start = Instant::now();
+        let mut since: Option<Instant> = None;
+        while start.elapsed() < Duration::from_secs(3) {
+            if is_size(id, width, height) {
+                // The size can be the old one for a moment after a change.
+                if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(300) {
+                    return true;
+                }
+            } else {
+                since = None;
+                pick_mode(id, width, height);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
     }
 
     impl Display {
@@ -163,6 +243,10 @@ mod imp {
                 let ok: Bool = msg_send![&*self.obj, applySettings: &*settings];
                 if !ok.as_bool() {
                     bail!("macOS refused {width}x{height} for the virtual screen");
+                }
+                if !switch_mode(self.id, width, height) {
+                    let b = CGDisplayBounds(self.id);
+                    tracing::warn!("asked for a {width}x{height} virtual screen, macOS is using {}x{}", b.width, b.height);
                 }
                 self.size = (width, height);
                 Ok(())
