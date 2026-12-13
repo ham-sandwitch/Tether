@@ -4,6 +4,17 @@ Each release's notes are taken from its section here and shown on the
 release page and in Tether's update banner. Write them for the person using
 Tether: what they'll notice, and anything they need to do.
 
+## 0.1.8
+
+Update both computers: 0.1.8 can't connect to 0.1.7 or older.
+
+- Less delay when viewing a screen. Each frame is now split into stripes that are encoded and decoded on several processor cores at once, and parts of the screen that didn't change aren't re-sent. On a Retina Mac screen this makes each frame about two to three times quicker to encode and about twice as quick to decode, with the same sharpness at the higher quality settings.
+- Colour conversion, which took almost as long as the video encoding itself, is now three to six times faster on both ends.
+- The Mac's pointer is no longer drawn into the picture when you view a Mac. You see only your own pointer, which moves instantly instead of trailing behind.
+- When the other computer has two or more screens, a bar under the picture has a button for each. Click one to switch, and the window title shows which screen you're on. Clicks then go to that screen.
+- Viewing a 5K or larger screen now works; it streams at 3840 pixels wide.
+- Tip: with the faster encoding, Settings › Remote desktop frame rate › 60 fps is worth trying for smoother movement, especially when a Mac is sharing its screen.
+
 ## 0.1.7
 
 - Device cards now use the window's full width. With two or more devices they sit side by side when there's room.

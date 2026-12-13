@@ -27,24 +27,47 @@ fn main() -> Result<()> {
 }
 
 /// Decodes `n` frames, asks for a window half the size and waits for frames
-/// at that size, sends one key press, then closes. Prints a summary.
+/// at that size; if the host has several screens, switches to another one
+/// and waits for its picture. Then sends one key press and closes. Prints a
+/// summary.
 fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
     use tether_codec::VideoDecoder;
     use tether_viewer::{read_msg, write_msg, FromViewer, ToViewer};
     let mut s = std::net::TcpStream::connect(addr)?;
     write_msg(&mut s, &FromViewer::Hello { token: token.into() })?;
-    let mut dec = tether_codec::H264Decoder::new()?;
+    let mut dec = tether_codec::StripedDecoder::new()?;
     let mut decoded = 0;
     let mut size = (0, 0);
     let mut resized: Option<(u32, u32)> = None;
-    while decoded < n || resized.is_some_and(|r| size.0 > r.0 || size.1 > r.1) {
+    let mut screens: Vec<u32> = Vec::new();
+    let mut current = 0;
+    // The screen we switched to, and the picture size before.
+    let mut switch: Option<(u32, (u32, u32))> = None;
+    let mut switched = false;
+    loop {
+        let resize_done = resized.is_some_and(|r| size.0 <= r.0 && size.1 <= r.1);
+        if decoded >= n && resize_done {
+            match switch {
+                None if screens.len() > 1 => {
+                    let to = *screens.iter().find(|&&id| id != current).unwrap_or(&current);
+                    write_msg(&mut s, &FromViewer::SwitchDisplay { id: to })?;
+                    switch = Some((to, size));
+                }
+                Some((to, before)) if current == to && size != before => {
+                    switched = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
         if decoded == n && resized.is_none() {
             let r = (size.0 / 2, size.1 / 2);
             write_msg(&mut s, &FromViewer::Resize { width: r.0, height: r.1 })?;
             resized = Some(r);
         }
         if decoded > n + 300 {
-            anyhow::bail!("the host never streamed at the new window size");
+            anyhow::bail!("the host never streamed at the new window size or screen");
         }
         match read_msg::<_, ToViewer>(&mut s)? {
             Some(ToViewer::Frame { data, .. }) => {
@@ -64,6 +87,10 @@ fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
             }
             Some(ToViewer::Start { .. }) => {}
             Some(ToViewer::Status(note)) => eprintln!("status: {note:?}"),
+            Some(ToViewer::Displays { list, current: c }) => {
+                screens = list.into_iter().map(|(id, _)| id).collect();
+                current = c;
+            }
             Some(ToViewer::End { reason }) => anyhow::bail!("ended early: {reason}"),
             None => anyhow::bail!("agent closed"),
         }
@@ -73,7 +100,7 @@ fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
     write_msg(&mut s, &FromViewer::Input(tether_proto::InputEvent::MouseMove { x: 0.5, y: 0.5 }))?;
     std::thread::sleep(std::time::Duration::from_millis(300));
     write_msg(&mut s, &FromViewer::Closed)?;
-    println!("decoded {decoded} frames at {}x{}", size.0, size.1);
+    println!("decoded {decoded} frames at {}x{}{}", size.0, size.1, if switched { " after switching screens" } else { "" });
     Ok(())
 }
 

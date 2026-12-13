@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tether_capture::DisplayGeometry;
-use tether_codec::{default_bitrate, fit_size, H264Encoder, RgbaImage, Scaler, VideoEncoder};
+use tether_codec::{default_bitrate, fit_size, RgbaImage, Scaler, StripedEncoder, VideoEncoder, MAX_SIZE};
 use tether_net::RemotePolicy;
 use tether_proto::{chunk_frame, read_frame, write_frame, Control, FrameAssembler, InputEvent, VideoChunk};
 use tether_viewer::{FromViewer, ToViewer};
@@ -30,6 +30,8 @@ pub struct HostHandle {
     fps: u32,
     /// The viewer's window changed: the most to stream at.
     resize: Arc<Mutex<Option<(u32, u32)>>>,
+    /// The viewer asked for another screen.
+    switch: Arc<Mutex<Option<u32>>>,
 }
 
 /// What the viewer asks for: the user's quality choice for this device, or
@@ -48,8 +50,8 @@ pub fn target_kbps(quality_kbps: u32, link: Option<tether_net::LinkStats>) -> u3
 pub struct ViewHandle {
     session_id: Option<u32>,
     chunks: Option<mpsc::UnboundedSender<VideoChunk>>,
-    /// Notes from the host for the viewer window's title.
-    notes: Option<mpsc::UnboundedSender<Option<String>>>,
+    /// Messages for the viewer window from the host (status notes, screens).
+    notes: Option<mpsc::UnboundedSender<ToViewer>>,
     stop: Arc<Notify>,
     reason: Arc<Mutex<Option<String>>>,
     /// Tell the host when we stop (false when the host ended it).
@@ -174,7 +176,7 @@ async fn run_viewer(
     width: u32,
     height: u32,
     mut chunks: mpsc::UnboundedReceiver<VideoChunk>,
-    mut notes: mpsc::UnboundedReceiver<Option<String>>,
+    mut notes: mpsc::UnboundedReceiver<ToViewer>,
     stop: Arc<Notify>,
     reason: Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
@@ -239,11 +241,14 @@ async fn run_viewer(
                 Some(FromViewer::Resize { width, height }) => {
                     let _ = s.send(Control::RemoteResize { session: session_id, max_width: width, max_height: height });
                 }
+                Some(FromViewer::SwitchDisplay { id }) => {
+                    let _ = s.send(Control::RemoteSwitch { session: session_id, display: id });
+                }
                 Some(FromViewer::Hello { .. }) => {}
                 Some(FromViewer::Closed) | None => break true,
             },
             Some(note) = notes.recv() => {
-                if write_frame(&mut wr, &ToViewer::Status(note)).await.is_err() {
+                if write_frame(&mut wr, &note).await.is_err() {
                     break true;
                 }
             }
@@ -273,7 +278,7 @@ pub fn on_status(inner: &Inner, s: &PeerSession, session: u32, note: Option<Stri
     let v = s.view.lock().unwrap();
     if let Some(h) = v.as_ref().filter(|h| h.session_id == Some(session)) {
         if let Some(tx) = &h.notes {
-            let _ = tx.send(note.clone());
+            let _ = tx.send(ToViewer::Status(note.clone()));
         }
         if let Some(n) = note {
             inner.emit(AgentEvent::Error { message: format!("{}: {n}", s.name()) });
@@ -281,10 +286,26 @@ pub fn on_status(inner: &Inner, s: &PeerSession, session: u32, note: Option<Stri
     }
 }
 
+/// The host's screens, and which one we're shown.
+pub fn on_displays(s: &PeerSession, session: u32, displays: Vec<tether_proto::DisplayInfo>, current: u32) {
+    let v = s.view.lock().unwrap();
+    if let Some(tx) = v.as_ref().filter(|h| h.session_id == Some(session)).and_then(|h| h.notes.as_ref()) {
+        let list = displays.into_iter().map(|d| (d.id, d.name)).collect();
+        let _ = tx.send(ToViewer::Displays { list, current });
+    }
+}
+
+/// The viewer wants another of our screens.
+pub fn on_switch(s: &PeerSession, session: u32, display: u32) {
+    if let Some(h) = s.host.lock().unwrap().as_ref().filter(|h| h.session_id == session) {
+        *h.switch.lock().unwrap() = Some(display);
+    }
+}
+
 /// The viewer's window changed size.
 pub fn on_resize(s: &PeerSession, session: u32, max_w: u32, max_h: u32) {
     if let Some(h) = s.host.lock().unwrap().as_ref().filter(|h| h.session_id == session) {
-        *h.resize.lock().unwrap() = Some((max_w.clamp(64, 7680), max_h.clamp(64, 4320)));
+        *h.resize.lock().unwrap() = Some((max_w.clamp(64, MAX_SIZE.0), max_h.clamp(64, 4320)));
     }
 }
 
@@ -369,7 +390,8 @@ pub fn on_request(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, 
             return;
         }
         // 0: the viewer wants this screen's own resolution (actual size).
-        let max_w = if max_w == 0 { 7680 } else { max_w.min(7680) };
+        // (H.264 tops out at 3840 wide here; taller is fine, in stripes.)
+        let max_w = if max_w == 0 { MAX_SIZE.0 } else { max_w.min(MAX_SIZE.0) };
         let max_h = if max_h == 0 { 4320 } else { max_h.min(4320) };
         start_hosting(inner, s, display, max_w, max_h, max_kbps);
     });
@@ -413,15 +435,7 @@ fn host_loop(
     (max_w, max_h): (u32, u32),
     max_kbps: u32,
 ) -> Result<()> {
-    let mut source = (inner.backends.screen)(display, fps)?;
-    let mut frame = None;
-    for _ in 0..20 {
-        if let Some(f) = source.next_frame(Duration::from_millis(250))? {
-            frame = Some(f);
-            break;
-        }
-    }
-    let frame = frame.context("the screen produced no frames (is screen recording allowed?)")?;
+    let (mut source, frame) = open_screen(inner, display, fps)?;
     let (w, h) = fit_size(frame.width, frame.height, max_w, max_h);
     // The viewer's limit (from its quality setting or speed test), else a
     // generous default for the resolution. Start at half and climb.
@@ -429,12 +443,13 @@ fn host_loop(
     // A quality the user picked starts there; Auto starts at half and climbs.
     let start = if max_kbps > 0 { target } else { (target / 2).max(1_000_000).min(target) };
     tracing::info!("sharing {w}x{h} at {fps} fps, up to {} kbit/s", target / 1000);
-    let mut enc = H264Encoder::new(w, h, fps, start)?;
+    let mut enc = StripedEncoder::new(w, h, fps, start)?;
     let mut scaler = Scaler::default();
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe = Arc::new(AtomicBool::new(false));
     let bitrate = Arc::new(AtomicU32::new(start));
     let resize = Arc::new(Mutex::new(None));
+    let switch = Arc::new(Mutex::new(None));
     *s.host.lock().unwrap() = Some(HostHandle {
         session_id,
         geometry: source.geometry(),
@@ -445,23 +460,23 @@ fn host_loop(
         min_bitrate: (target / 4).max(500_000).min(target),
         fps,
         resize: resize.clone(),
+        switch: switch.clone(),
     });
     s.send(Control::RemoteAccepted { session: session_id, width: w, height: h })?;
     inner.emit(AgentEvent::Hosting { peer_id: s.peer_id.clone(), name: s.name(), active: true });
     inner.emit(AgentEvent::PeersChanged);
+    let mut current = source.info().id;
+    send_displays(inner, s, session_id, current);
+    // The most the viewer wants, kept for when the screen changes.
+    let mut limit = (max_w, max_h);
 
     let mut n: u32 = 0;
     let mut fresh = true;
     let mut warned = false;
-    // After the screen changes, keep re-encoding the still image for up to
-    // 2 s: each pass adds detail (how much depends on the bitrate) until the
-    // encoder has nothing left to add.
-    let refine_frames = fps * 2;
-    let mut refine_left = 0u32;
-    let mut tiny = 0u32;
     let (mut w, mut h) = (w, h);
-    let mut img = scaled_frame(&mut scaler, &frame, w, h);
-    let mut raw = frame;
+    // The captured frame, kept only when it differs from what we encode
+    // (so a resize can rescale from the full detail).
+    let (mut img, mut raw) = scaled_frame(&mut scaler, frame, w, h);
     // Tell the viewer when its input can't work here (and when it can again).
     let mut input_ok: Option<bool> = None;
     let mut input_checked = Instant::now() - Duration::from_secs(60);
@@ -480,39 +495,50 @@ fn host_loop(
                 input_ok = Some(ok);
             }
         }
+        let wanted = switch.lock().unwrap().take();
+        if let Some(id) = wanted.filter(|id| *id != current) {
+            match open_screen(inner, Some(id), fps) {
+                Ok((src, f)) => {
+                    tracing::info!("now sharing display {id}");
+                    if let Some(h) = s.host.lock().unwrap().as_mut().filter(|h| h.session_id == session_id) {
+                        h.geometry = src.geometry();
+                    }
+                    source = src;
+                    current = id;
+                    (w, h) = fit_size(f.width, f.height, limit.0, limit.1);
+                    enc = StripedEncoder::new(w, h, fps, bitrate.load(Ordering::SeqCst))?;
+                    (img, raw) = scaled_frame(&mut scaler, f, w, h);
+                    fresh = true;
+                }
+                Err(e) => tracing::warn!("could not switch to display {id}: {e:#}"),
+            }
+        }
+        if wanted.is_some() {
+            // Confirm which screen is showing (the old one if that failed).
+            send_displays(inner, s, session_id, current);
+        }
         if let Some((mw, mh)) = resize.lock().unwrap().take() {
-            let (nw, nh) = fit_size(raw.width, raw.height, mw, mh);
+            limit = (mw, mh);
+            let src = raw.take().unwrap_or_else(|| img.clone());
+            let (nw, nh) = fit_size(src.width, src.height, mw, mh);
             if (nw, nh) != (w, h) {
                 tracing::info!("viewer window changed: now streaming {nw}x{nh}");
                 (w, h) = (nw, nh);
-                enc = H264Encoder::new(w, h, fps, bitrate.load(Ordering::SeqCst))?;
-                img = scaled_frame(&mut scaler, &raw, w, h);
+                enc = StripedEncoder::new(w, h, fps, bitrate.load(Ordering::SeqCst))?;
                 fresh = true;
             }
+            (img, raw) = scaled_frame(&mut scaler, src, w, h);
         }
-        let forced = keyframe.load(Ordering::SeqCst);
-        if fresh || forced || refine_left > 0 {
-            if keyframe.swap(false, Ordering::SeqCst) {
-                enc.request_keyframe();
-            }
+        let forced = keyframe.swap(false, Ordering::SeqCst);
+        if forced {
+            enc.request_keyframe();
+        }
+        // A changed screen is encoded at once; a still one keeps being
+        // re-encoded for a moment, each pass adding detail, until there's
+        // nothing left to add (the encoder decides, stripe by stripe).
+        if fresh || forced || enc.refining() {
             enc.set_bitrate(bitrate.load(Ordering::SeqCst));
-            if fresh {
-                refine_left = refine_frames;
-                tiny = 0;
-            } else if !forced {
-                refine_left -= 1;
-            }
             let out = enc.encode(&img)?;
-            if !fresh && !forced {
-                // Nothing (or almost nothing) left to add: the image is as
-                // sharp as it will get.
-                if out.as_ref().map_or(true, |o| o.data.len() < 600) {
-                    tiny += 1;
-                    if tiny >= 3 {
-                        refine_left = 0;
-                    }
-                }
-            }
             if let Some(out) = out {
                 n = n.wrapping_add(1);
                 for c in chunk_frame(session_id, n, out.keyframe, &out.data) {
@@ -529,11 +555,10 @@ fn host_loop(
                 }
             }
         }
-        let wait = if refine_left > 0 { 1000 / fps.max(1) } else { 100 };
+        let wait = if enc.refining() { 1000 / fps.max(1) } else { 100 };
         match source.next_frame(Duration::from_millis(wait as u64))? {
             Some(f) => {
-                img = scaled_frame(&mut scaler, &f, w, h);
-                raw = f;
+                (img, raw) = scaled_frame(&mut scaler, f, w, h);
                 fresh = true;
             }
             None => fresh = false,
@@ -542,11 +567,29 @@ fn host_loop(
     Ok(())
 }
 
-fn scaled_frame(scaler: &mut Scaler, frame: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+/// The frame at `w × h`, and the original when that took scaling.
+/// Start capturing a screen and wait for its first picture.
+fn open_screen(inner: &Inner, display: Option<u32>, fps: u32) -> Result<(Box<dyn tether_capture::ScreenSource>, RgbaImage)> {
+    let mut source = (inner.backends.screen)(display, fps)?;
+    for _ in 0..20 {
+        if let Some(f) = source.next_frame(Duration::from_millis(250))? {
+            return Ok((source, f));
+        }
+    }
+    bail!("the screen produced no frames (is screen recording allowed?)")
+}
+
+/// Tell the viewer our screens and which one it's seeing.
+fn send_displays(inner: &Inner, s: &PeerSession, session: u32, current: u32) {
+    let displays = (inner.backends.displays)().into_iter().map(|(d, _)| d).collect();
+    let _ = s.send(Control::RemoteDisplays { session, displays, current });
+}
+
+fn scaled_frame(scaler: &mut Scaler, frame: RgbaImage, w: u32, h: u32) -> (RgbaImage, Option<RgbaImage>) {
     if (frame.width, frame.height) == (w, h) {
-        frame.clone()
+        (frame, None)
     } else {
-        scaler.resize(frame, w, h)
+        (scaler.resize(&frame, w, h), Some(frame))
     }
 }
 

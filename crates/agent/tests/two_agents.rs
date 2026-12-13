@@ -21,6 +21,10 @@ struct Fakes {
     actions: Arc<Mutex<Vec<SystemAction>>>,
     /// Pretend input can't be injected (macOS without Accessibility).
     no_inject: Arc<std::sync::atomic::AtomicBool>,
+    /// Give the computer a second, wider screen (id 1).
+    two_screens: bool,
+    /// The screens input was aimed at.
+    targets: Arc<Mutex<Vec<DisplayGeometry>>>,
 }
 
 struct SharedClipboard(Arc<Mutex<Option<ClipboardContent>>>, Arc<Mutex<Option<Vec<PathBuf>>>>);
@@ -42,28 +46,41 @@ impl ClipboardBackend for SharedClipboard {
     }
 }
 
-struct SharedInjector(Arc<Mutex<Vec<InputEvent>>>);
+struct SharedInjector(Arc<Mutex<Vec<InputEvent>>>, Arc<Mutex<Vec<DisplayGeometry>>>);
 impl InputInjector for SharedInjector {
     fn inject(&mut self, ev: InputEvent) -> Result<()> {
         self.0.lock().unwrap().push(ev);
         Ok(())
     }
-    fn set_target(&mut self, _geo: DisplayGeometry) {}
+    fn set_target(&mut self, geo: DisplayGeometry) {
+        self.1.lock().unwrap().push(geo);
+    }
 }
 
 fn backends(f: &Fakes) -> Backends {
     let (cb, inj, act) = (f.clipboard.clone(), f.injected.clone(), f.actions.clone());
     let files = f.clip_files.clone();
     let no_inject = f.no_inject.clone();
+    let (two, targets) = (f.two_screens, f.targets.clone());
     Backends {
         clipboard: Some(Arc::new(move || Ok(Box::new(SharedClipboard(cb.clone(), files.clone())) as Box<dyn ClipboardBackend>))),
-        injector: Arc::new(move || Ok(Box::new(SharedInjector(inj.clone())) as Box<dyn InputInjector>)),
-        screen: Arc::new(|_, fps| Ok(Box::new(TestPattern::new(320, 240, fps)) as Box<dyn ScreenSource>)),
-        displays: Arc::new(|| {
-            vec![(
+        injector: Arc::new(move || Ok(Box::new(SharedInjector(inj.clone(), targets.clone())) as Box<dyn InputInjector>)),
+        screen: Arc::new(|display, fps| {
+            let (w, h) = if display == Some(1) { (400, 160) } else { (320, 240) };
+            Ok(Box::new(TestPattern::new(w, h, fps)) as Box<dyn ScreenSource>)
+        }),
+        displays: Arc::new(move || {
+            let mut d = vec![(
                 DisplayInfo { id: 0, name: "Test".into(), width: 640, height: 480, primary: true, frame: tether_proto::Frame { x: 0, y: 0, w: 640, h: 480 } },
                 DisplayGeometry { x: 0, y: 0, width: 640, height: 480 },
-            )]
+            )];
+            if two {
+                d.push((
+                    DisplayInfo { id: 1, name: "Wide".into(), width: 400, height: 160, primary: false, frame: tether_proto::Frame { x: 640, y: 0, w: 400, h: 160 } },
+                    DisplayGeometry { x: 640, y: 0, width: 400, height: 160 },
+                ));
+            }
+            d
         }),
         notifications: false,
         show_notification: Arc::new(|_, _| {}),
@@ -580,4 +597,32 @@ async fn viewer_is_told_when_the_host_cannot_be_controlled() {
     let e = next_event(&mut ev_b, |e| matches!(e, AgentEvent::Error { .. })).await;
     assert!(format!("{e:?}").contains("click Fix"), "{e:?}");
     next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
+}
+
+/// The host has two screens: the viewer switches to the second, and its
+/// clicks then land there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn viewer_switches_to_the_other_screen() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fa = Fakes::default();
+    let fb = Fakes { two_screens: true, ..Fakes::default() };
+    let a = agent(da.path(), &fa).await;
+    let b = agent(db.path(), &fb).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+    let mut perms = b.peers().into_iter().find(|p| p.id == ida).unwrap().permissions.unwrap();
+    perms.remote_control = RemotePolicy::AlwaysAllow;
+    b.set_permissions(&ida, perms).unwrap();
+
+    let mut ev_a = a.subscribe();
+    a.start_remote(&idb, None).await.unwrap();
+    // The headless viewer switches screens, waits for the new picture, then
+    // clicks and closes.
+    let ended = next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
+    assert!(matches!(&ended, AgentEvent::Viewing { reason: Some(r), .. } if r.contains("closed")), "{ended:?}");
+    wait_for("input", || fb.injected.lock().unwrap().contains(&InputEvent::MouseMove { x: 0.5, y: 0.5 })).await;
+    let targets = fb.targets.lock().unwrap().clone();
+    assert_eq!(targets.last().map(|g| g.width), Some(400), "input goes to the screen being shown: {targets:?}");
 }

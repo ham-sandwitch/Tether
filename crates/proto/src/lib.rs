@@ -11,7 +11,7 @@ pub mod input;
 pub use input::{InputEvent, Key, MouseButton, ShortcutMap, ShortcutMapper};
 
 /// Bumped on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// mDNS service type advertised by every device.
 pub const SERVICE_TYPE: &str = "_tether._udp.local.";
 /// ALPN used on the QUIC connection.
@@ -213,6 +213,11 @@ pub enum Control {
     RemoteStatus { session: u32, note: Option<String> },
     /// Viewer feedback used for adaptive bitrate.
     RemoteStats { session: u32, lost_frames: u32, rtt_ms: u32 },
+    /// From the host: its screens and which one is being shared. Sent when a
+    /// session starts and after every switch.
+    RemoteDisplays { session: u32, displays: Vec<DisplayInfo>, current: u32 },
+    /// From the viewer: share this screen instead.
+    RemoteSwitch { session: u32, display: u32 },
 
     // Shared keyboard/mouse (KVM)
     /// The pointer crossed onto the receiver at (`x`, `y`). Positions are in

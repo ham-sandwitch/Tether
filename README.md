@@ -15,7 +15,13 @@ Each feature can be turned on or off separately for each paired device. Remote c
 
 **Screen quality.** Each device card has a **Screen quality** choice (Auto, or a fixed 4/10/25/50/100 Mbit/s) and a **Test speed** button that measures the connection both ways. In Auto, Tether uses 60% of the measured speed (up to 100 Mbit/s) as the ceiling and runs a quick test the first time you view a device; it starts at half and adapts to lost frames. A fixed quality starts at full rate. When the screen stops changing, the host keeps re-encoding it for up to 2 seconds so a still screen sharpens fully.
 
-**Screen size.** **Fit to window** streams at exactly the size of the viewer window (it adjusts a moment after you resize it), so the picture is scaled once, on the other computer, and never again. **Actual size** shows every pixel of the other screen as one pixel here; push the pointer against the window's edge to scroll. H.264 stores colour at half resolution, so thin coloured text can look a little soft even at full quality.
+**Screen size.** **Fit to window** streams at exactly the size of the viewer window (it adjusts a moment after you resize it), so the picture is scaled once, on the other computer, and never again. **Actual size** shows every pixel of the other screen as one pixel here; push the pointer against the window's edge to scroll. H.264 stores colour at half resolution, so thin coloured text can look a little soft even at full quality. Screens wider than 3840 pixels (5K and up) are streamed at 3840 wide.
+
+**Several screens.** When the other computer has more than one screen, the viewer window shows a bar under the picture with a button for each; click one to switch. The window title names the screen being shown.
+
+**Pointer.** The other computer's pointer isn't drawn into the picture: you see your own, which moves without waiting for the network.
+
+**Speed.** Each frame is cut into horizontal stripes, encoded side by side on several cores and decoded the same way at the other end; stripes that didn't change aren't encoded or sent. `cargo run --release -p tether-codec --example pipeline -- 2940 1912` times the encoder and decoder at a given size.
 
 ## How it works
 
@@ -30,7 +36,7 @@ crates/
   system     Wake-on-LAN, lock/sleep/restart/shutdown
   notify     notification listener (Windows) / Notification Center reader (macOS), toasts
   capture    screen capture: xcap (ScreenCaptureKit on macOS, DXGI/WGC on Windows)
-  codec      H.264 encode/decode (OpenH264)
+  codec      H.264 encode/decode (OpenH264), in parallel stripes
   input      input injection (SendInput / CGEvent) and physical key maps
   viewer     the remote-desktop window (winit + softbuffer), run as a child process
   kvm        global input hooks and edge-crossing logic
@@ -106,7 +112,7 @@ Devices find each other with mDNS (`_tether._udp`) and, because routers and OS m
 
 - **Notification reading on macOS is best effort.** macOS has no public API for reading other apps' notifications, so Tether reads Notification Center's own database. That needs Full Disk Access, and a macOS update may break it. Showing notifications that come from the other computer works normally.
 - **Notification reading on Windows needs package identity.** `UserNotificationListener` only works for packaged apps. The `.msi` and `.exe` installers don't have package identity, so with them the app reports that notification reading is unavailable. Everything else works, including showing notifications from the Mac. Shipping an MSIX, or a sparse package alongside the installer, is the next packaging step.
-- **H.264 encoding is software-only.** Tether uses OpenH264 for now. It is fine for 1080p at 30 fps on a modern CPU. Hardware encoders (Media Foundation, VideoToolbox) can plug in behind the `VideoEncoder` trait.
+- **H.264 encoding is software-only.** Tether uses OpenH264, spread over several cores in stripes. Hardware encoders (Media Foundation, VideoToolbox) would cut the delay further and can plug in behind the `VideoEncoder` trait.
 - **H.264 patent licensing.** OpenH264 is compiled from source here, and Cisco's royalty-free H.264 patent coverage only applies to Cisco's own prebuilt binaries. Check this before distributing builds publicly. Alternatives are loading Cisco's binary at runtime (the `openh264` crate's `libloading` feature) or using the OS hardware encoders.
 - **Controlling a Mac needs Accessibility.** Without it macOS ignores remote input. Tether now says so in the viewer's title and on the Mac, with a **Fix** button.
 - **Reserved shortcuts stay local.** While viewing, shortcuts the local OS reserves (Cmd+Tab, the Windows key, Ctrl+Alt+Del) act on the local computer. On Windows, the UAC secure desktop cannot be controlled remotely.

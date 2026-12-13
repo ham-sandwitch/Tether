@@ -171,7 +171,9 @@ mod imp {
                 .context("no displays")?,
         };
         let (info, geo) = describe(&m)?;
-        let opts = VideoRecorderOptions::default().fps(fps).captures_cursor(true).channel_capacity(2);
+        // No pointer in the picture: the viewer shows its own, which moves
+        // instantly instead of a network round trip behind.
+        let opts = VideoRecorderOptions::default().fps(fps).captures_cursor(false).channel_capacity(2);
         let (recorder, frames) = m.video_recorder_with_options(opts)?;
         recorder.start()?;
         Ok(Box::new(XcapSource { _recorder: recorder, frames, info, geo }))

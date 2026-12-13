@@ -13,7 +13,7 @@ use std::net::TcpStream;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use tether_codec::{H264Decoder, RgbaImage, VideoDecoder};
+use tether_codec::{RgbaImage, StripedDecoder, VideoDecoder};
 use tether_proto::{InputEvent, Key, MouseButton, ShortcutMap, ShortcutMapper};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +25,8 @@ pub enum ToViewer {
     Frame { data: Vec<u8>, keyframe: bool },
     /// A note to show in the title, e.g. why the other computer ignores input.
     Status(Option<String>),
+    /// The other computer's screens (id, name) and the one being shown.
+    Displays { list: Vec<(u32, String)>, current: u32 },
     End { reason: String },
 }
 
@@ -36,6 +38,8 @@ pub enum FromViewer {
     /// The window's drawing area changed (physical pixels): stream at this
     /// size so nothing is scaled twice.
     Resize { width: u32, height: u32 },
+    /// Show this screen of the other computer instead.
+    SwitchDisplay { id: u32 },
     Closed,
 }
 
@@ -198,9 +202,128 @@ impl Blitter {
     }
 }
 
+/// A screen button in the bar under the picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarButton {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub id: u32,
+}
+
+impl BarButton {
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        px >= self.x as f64 && px < (self.x + self.w) as f64 && py >= self.y as f64 && py < (self.y + self.h) as f64
+    }
+}
+
+/// Height of the screen bar at this display scale (0 with one screen).
+pub fn bar_height(screens: usize, scale: f64) -> u32 {
+    if screens > 1 {
+        (34.0 * scale).round() as u32
+    } else {
+        0
+    }
+}
+
+/// Where the buttons for `ids` go in a bar `bar_h` tall at the bottom of a
+/// `win_w × win_h` window: a centred row.
+pub fn bar_buttons(win_w: u32, win_h: u32, bar_h: u32, ids: &[u32], scale: f64) -> Vec<BarButton> {
+    let (bw, bh, gap) = ((46.0 * scale) as u32, (26.0 * scale) as u32, (8.0 * scale) as u32);
+    let n = ids.len() as u32;
+    let total = n * bw + n.saturating_sub(1) * gap;
+    let x0 = win_w.saturating_sub(total) / 2;
+    let y = win_h.saturating_sub(bar_h) + bar_h.saturating_sub(bh) / 2;
+    ids.iter().enumerate().map(|(i, &id)| BarButton { x: x0 + i as u32 * (bw + gap), y, w: bw, h: bh, id }).collect()
+}
+
+/// 3×5 pixel digits, top row first, three bits per row.
+const DIGITS: [u16; 10] = [
+    0b111_101_101_101_111,
+    0b010_110_010_010_111,
+    0b111_001_111_100_111,
+    0b111_001_111_001_111,
+    0b101_101_111_001_001,
+    0b111_100_111_001_111,
+    0b111_100_111_101_111,
+    0b111_001_001_001_001,
+    0b111_101_111_101_111,
+    0b111_101_111_001_111,
+];
+
+/// A window buffer (0RGB pixels) to draw shapes on.
+pub struct Canvas<'a> {
+    pub buf: &'a mut [u32],
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Canvas<'_> {
+    fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, c: u32) {
+        for yy in y.min(self.h)..(y + h).min(self.h) {
+            let row = &mut self.buf[(yy * self.w) as usize..][..self.w as usize];
+            for px in &mut row[x.min(self.w) as usize..(x + w).min(self.w) as usize] {
+                *px = c;
+            }
+        }
+    }
+
+    /// A rectangle's border, `t` thick.
+    fn outline(&mut self, (x, y, w, h): (u32, u32, u32, u32), t: u32, c: u32) {
+        self.fill(x, y, w, t, c);
+        self.fill(x, (y + h).saturating_sub(t), w, t, c);
+        self.fill(x, y, t, h, c);
+        self.fill((x + w).saturating_sub(t), y, t, h, c);
+    }
+}
+
+/// Draw the screen bar: a small monitor with its number for each of the
+/// other computer's screens, the one being shown highlighted.
+pub fn draw_bar(c: &mut Canvas, bar_h: u32, buttons: &[BarButton], current: u32, hover: Option<u32>, scale: f64) {
+    if bar_h == 0 || c.h < bar_h {
+        return;
+    }
+    let top = c.h - bar_h;
+    c.fill(0, top, c.w, bar_h, 0x0016_181d);
+    c.fill(0, top, c.w, (scale.round() as u32).max(1), 0x002a_2d35);
+    let t = (scale.round() as u32).max(1);
+    for (i, b) in buttons.iter().enumerate() {
+        let on = b.id == current;
+        let bg = if on {
+            0x003b_6fe0
+        } else if hover == Some(b.id) {
+            0x0030_343c
+        } else {
+            0x0024_272e
+        };
+        let fg = if on { 0x00ff_ffff } else { 0x00b8_bcc6 };
+        c.fill(b.x, b.y, b.w, b.h, bg);
+        // The monitor: a frame on a little stand.
+        let (iw, ih) = ((24.0 * scale) as u32, (15.0 * scale) as u32);
+        let ix = b.x + (b.w - iw.min(b.w)) / 2;
+        let iy = b.y + (3.0 * scale) as u32;
+        c.outline((ix, iy, iw, ih), t, fg);
+        let (sw, sh) = ((8.0 * scale) as u32, (2.0 * scale).max(1.0) as u32);
+        c.fill(ix + (iw - sw.min(iw)) / 2, iy + ih + t, sw, sh, fg);
+        // Its number, in the middle.
+        let d = DIGITS[(i + 1) % 10];
+        let p = ((1.5 * scale).round() as u32).max(1);
+        let (dx, dy) = (ix + (iw.saturating_sub(3 * p)) / 2, iy + (ih.saturating_sub(5 * p)) / 2);
+        for row in 0..5 {
+            for col in 0..3 {
+                if d >> (14 - (row * 3 + col)) & 1 == 1 {
+                    c.fill(dx + col * p, dy + row * p, p, p, fg);
+                }
+            }
+        }
+    }
+}
+
 enum UserEvent {
     Start { title: String, width: u32, height: u32, shortcuts: ShortcutMap },
     Status(Option<String>),
+    Displays(Vec<(u32, String)>, u32),
     Frame(RgbaImage),
     End(String),
 }
@@ -224,6 +347,14 @@ struct App {
     /// The window size to ask the host for, once resizing settles.
     resize_due: Option<(std::time::Instant, (u32, u32))>,
     last_requested: (u32, u32),
+    /// The other computer's screens (id, name) and the one shown.
+    displays: Vec<(u32, String)>,
+    current: u32,
+    buttons: Vec<BarButton>,
+    hover: Option<u32>,
+    /// A press landed on the bar (so its release isn't sent on).
+    bar_press: bool,
+    cursor: (f64, f64),
 }
 
 impl App {
@@ -240,7 +371,22 @@ impl App {
         }
     }
 
+    fn scale(&self) -> f64 {
+        self.window.as_ref().map_or(1.0, |w| w.scale_factor())
+    }
+
+    fn bar_h(&self) -> u32 {
+        bar_height(self.displays.len(), self.scale())
+    }
+
+    /// The part of a `w × h` window the picture gets (above the bar).
+    fn picture_area(&self, w: u32, h: u32) -> (u32, u32) {
+        (w, h.saturating_sub(self.bar_h()))
+    }
+
     fn redraw(&mut self) {
+        let bar_h = self.bar_h();
+        let scale = self.scale();
         let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else { return };
         let sz = win.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height)) else { return };
@@ -248,24 +394,40 @@ impl App {
             return;
         }
         let Ok(mut buf) = surface.buffer_mut() else { return };
+        let area_h = sz.height.saturating_sub(bar_h);
         match &self.frame {
             Some(img) if self.actual_size => {
-                let p = place_actual(img.width, img.height, sz.width, sz.height, self.pan);
+                let p = place_actual(img.width, img.height, sz.width, area_h, self.pan);
                 self.pan = (p.src_x as f64, p.src_y as f64);
                 self.placement = self.blitter.draw(img, &mut buf, sz.width, p);
             }
-            Some(img) => self.placement = self.blitter.blit(img, &mut buf, sz.width, sz.height),
+            Some(img) => self.placement = self.blitter.blit(img, &mut buf, sz.width, area_h),
             None => buf.fill(0x0010_1014),
         }
+        let ids: Vec<u32> = self.displays.iter().map(|d| d.0).collect();
+        self.buttons = if bar_h > 0 { bar_buttons(sz.width, sz.height, bar_h, &ids, scale) } else { Vec::new() };
+        draw_bar(&mut Canvas { buf: &mut buf, w: sz.width, h: sz.height }, bar_h, &self.buttons, self.current, self.hover, scale);
         let _ = buf.present();
+    }
+
+    fn request_redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 
     fn show_title(&self) {
         if let Some(w) = &self.window {
-            match &self.status {
-                Some(note) => w.set_title(&format!("{} · {note}", self.title)),
-                None => w.set_title(&self.title),
+            let mut t = self.title.clone();
+            if self.displays.len() > 1 {
+                if let Some((i, (_, name))) = self.displays.iter().enumerate().find(|(_, d)| d.0 == self.current) {
+                    t = if name.is_empty() { format!("{t} · Screen {}", i + 1) } else { format!("{t} · Screen {} ({name})", i + 1) };
+                }
             }
+            if let Some(note) = &self.status {
+                t = format!("{t} · {note}");
+            }
+            w.set_title(&t);
         }
     }
 
@@ -299,7 +461,8 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
         }
         let win = Rc::new(el.create_window(attrs).expect("create window"));
         let sz = win.inner_size();
-        self.schedule_resize((sz.width, sz.height), 0);
+        let area = self.picture_area(sz.width, sz.height);
+        self.schedule_resize(area, 0);
         let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer context");
         self.surface = Some(softbuffer::Surface::new(&ctx, win.clone()).expect("softbuffer surface"));
         self.window = Some(win);
@@ -319,6 +482,19 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
             UserEvent::Status(note) => {
                 self.status = note;
                 self.show_title();
+            }
+            UserEvent::Displays(list, current) => {
+                let had_bar = self.bar_h() > 0;
+                self.displays = list;
+                self.current = current;
+                let bar = self.bar_h();
+                if let (false, true, Some(w)) = (had_bar, bar > 0, &self.window) {
+                    // Make room for the bar under the picture.
+                    let sz = w.inner_size();
+                    let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(sz.width, sz.height + bar));
+                }
+                self.show_title();
+                self.request_redraw();
             }
             UserEvent::Frame(img) => {
                 self.frame = Some(img);
@@ -343,13 +519,20 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(size) => {
-                self.schedule_resize((size.width, size.height), 400);
+                let area = self.picture_area(size.width, size.height);
+                self.schedule_resize(area, 400);
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             }
             WindowEvent::Focused(false) => self.release_all(),
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+                let hover = self.buttons.iter().find(|b| b.contains(position.x, position.y)).map(|b| b.id);
+                if hover != self.hover {
+                    self.hover = hover;
+                    self.request_redraw();
+                }
                 if self.actual_size {
                     let (dx, dy) = edge_pan(&self.placement, position.x, position.y);
                     if dx != 0.0 || dy != 0.0 {
@@ -371,7 +554,22 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                     B::Forward => MouseButton::Forward,
                     B::Other(_) => return,
                 };
-                self.send(FromViewer::Input(InputEvent::Button { button, down: state == ElementState::Pressed }));
+                let down = state == ElementState::Pressed;
+                let on_bar = self.bar_h() > 0 && self.cursor.1 >= self.picture_area(0, self.window.as_ref().map_or(0, |w| w.inner_size().height)).1 as f64;
+                if down && on_bar {
+                    // Clicks on the bar are ours: switch screens.
+                    self.bar_press = true;
+                    if let Some(b) = self.buttons.iter().find(|b| b.contains(self.cursor.0, self.cursor.1)) {
+                        if b.id != self.current {
+                            self.send(FromViewer::SwitchDisplay { id: b.id });
+                        }
+                    }
+                    return;
+                }
+                if !down && std::mem::take(&mut self.bar_press) {
+                    return;
+                }
+                self.send(FromViewer::Input(InputEvent::Button { button, down }));
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
@@ -444,7 +642,7 @@ pub fn run(addr: &str, token: &str) -> Result<()> {
     let proxy = el.create_proxy();
     let out2 = out.clone();
     std::thread::spawn(move || {
-        let mut dec = match H264Decoder::new() {
+        let mut dec = match StripedDecoder::new() {
             Ok(d) => d,
             Err(e) => {
                 let _ = proxy.send_event(UserEvent::End(format!("decoder: {e}")));
@@ -470,6 +668,9 @@ pub fn run(addr: &str, token: &str) -> Result<()> {
                 }
                 Ok(Some(ToViewer::Status(note))) => {
                     let _ = proxy.send_event(UserEvent::Status(note));
+                }
+                Ok(Some(ToViewer::Displays { list, current })) => {
+                    let _ = proxy.send_event(UserEvent::Displays(list, current));
                 }
                 Ok(Some(ToViewer::End { reason })) => {
                     let _ = proxy.send_event(UserEvent::End(reason));
@@ -499,6 +700,12 @@ pub fn run(addr: &str, token: &str) -> Result<()> {
         status: None,
         resize_due: None,
         last_requested: (0, 0),
+        displays: Vec::new(),
+        current: 0,
+        buttons: Vec::new(),
+        hover: None,
+        bar_press: false,
+        cursor: (0.0, 0.0),
     };
     el.run_app(&mut app)?;
     Ok(())
@@ -587,6 +794,25 @@ mod tests {
         let p = place_actual(4, 4, 2, 2, (2.0, 2.0));
         Blitter::default().draw(&img, &mut buf, 2, p);
         assert_eq!(buf, vec![10 << 16, 11 << 16, 14 << 16, 15 << 16]);
+    }
+
+    #[test]
+    fn screen_bar_buttons_are_centred_and_drawn() {
+        assert_eq!(bar_height(1, 2.0), 0, "no bar with one screen");
+        let bar = bar_height(2, 1.0);
+        let b = bar_buttons(400, 300, bar, &[7, 9], 1.0);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].x + b[1].x + b[1].w, 400, "centred");
+        assert!(b[0].y >= 300 - bar && b[0].y + b[0].h <= 300);
+        assert!(b[1].contains((b[1].x + 3) as f64, (b[1].y + 3) as f64));
+        assert!(!b[0].contains((b[1].x + 3) as f64, (b[1].y + 3) as f64));
+        let mut buf = vec![0u32; 400 * 300];
+        draw_bar(&mut Canvas { buf: &mut buf, w: 400, h: 300 }, bar, &b, 9, None, 1.0);
+        let at = |x: u32, y: u32| buf[(y * 400 + x) as usize];
+        assert_eq!(at(1, 299), 0x0016_181d, "bar background");
+        assert_eq!(at(b[1].x + 1, b[1].y + 1), 0x003b_6fe0, "the shown screen is highlighted");
+        assert_eq!(at(b[0].x + 1, b[0].y + 1), 0x0024_272e);
+        assert_eq!(at(5, 5), 0, "the picture area is left alone");
     }
 
     #[test]

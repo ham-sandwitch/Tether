@@ -6,9 +6,7 @@
 
 use anyhow::{bail, Result};
 use openh264::decoder::Decoder;
-use openh264::encoder::{Encoder, EncoderConfig, FrameType, RateControlMode, UsageType};
 use openh264::formats::YUVSource;
-use openh264::OpenH264API;
 
 /// A tightly packed RGBA8 image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,30 +114,61 @@ mod color {
             Self { width, height, data: vec![0; width * height * 3 / 2] }
         }
 
-        /// Fill from RGBA. Colour is averaged over each 2×2 block.
-        pub fn read_rgba(&mut self, rgba: &[u8]) {
+        /// Fill from RGBA. Colour is averaged over each 2×2 block. Bands of
+        /// rows are converted on several threads.
+        pub fn read_rgba(&mut self, rgba: &[u8], threads: usize) {
             let (w, h) = (self.width, self.height);
             let (y_buf, uv) = self.data.split_at_mut(w * h);
             let (u_buf, v_buf) = uv.split_at_mut(w * h / 4);
-            for (i, px) in rgba.chunks_exact(4).enumerate() {
-                let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
-                y_buf[i] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            // Rows per band: even, so each band owns whole chroma rows.
+            let band = (h / 2).div_ceil(threads.max(1)) * 2;
+            if threads <= 1 {
+                rgba_band_to_i420(rgba, y_buf, u_buf, v_buf, w);
+                return;
             }
-            for cy in 0..h / 2 {
-                for cx in 0..w / 2 {
-                    let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let o = ((cy * 2 + dy) * w + cx * 2 + dx) * 4;
-                        r += rgba[o] as i32;
-                        g += rgba[o + 1] as i32;
-                        b += rgba[o + 2] as i32;
-                    }
-                    // Sums of four pixels: divide by 4 inside the shift (>> 10).
-                    let ci = cy * (w / 2) + cx;
-                    u_buf[ci] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128).clamp(0, 255) as u8;
-                    v_buf[ci] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128).clamp(0, 255) as u8;
+            std::thread::scope(|sc| {
+                let bands = rgba
+                    .chunks(band * w * 4)
+                    .zip(y_buf.chunks_mut(band * w))
+                    .zip(u_buf.chunks_mut(band / 2 * (w / 2)))
+                    .zip(v_buf.chunks_mut(band / 2 * (w / 2)));
+                for (((src, y), u), v) in bands {
+                    sc.spawn(move || rgba_band_to_i420(src, y, u, v, w));
                 }
+            });
+        }
+    }
+
+    /// Two rows at a time: luma for each pixel, chroma from each 2×2 block.
+    fn rgba_band_to_i420(src: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8], w: usize) {
+        let luma = |p: &[u8]| (((66 * p[0] as i32 + 129 * p[1] as i32 + 25 * p[2] as i32 + 128) >> 8) + 16) as u8;
+        for (((rows, yrows), urow), vrow) in src.chunks_exact(w * 8).zip(y.chunks_exact_mut(w * 2)).zip(u.chunks_exact_mut(w / 2)).zip(v.chunks_exact_mut(w / 2)) {
+            let (top, bottom) = rows.split_at(w * 4);
+            let (ytop, ybottom) = yrows.split_at_mut(w);
+            for (((t, b), (yt, yb)), (cu, cv)) in top
+                .chunks_exact(8)
+                .zip(bottom.chunks_exact(8))
+                .zip(ytop.chunks_exact_mut(2).zip(ybottom.chunks_exact_mut(2)))
+                .zip(urow.iter_mut().zip(vrow.iter_mut()))
+            {
+                yt[0] = luma(&t[0..4]);
+                yt[1] = luma(&t[4..8]);
+                yb[0] = luma(&b[0..4]);
+                yb[1] = luma(&b[4..8]);
+                let r = t[0] as i32 + t[4] as i32 + b[0] as i32 + b[4] as i32;
+                let g = t[1] as i32 + t[5] as i32 + b[1] as i32 + b[5] as i32;
+                let bl = t[2] as i32 + t[6] as i32 + b[2] as i32 + b[6] as i32;
+                // Sums of four pixels: divide by 4 inside the shift (>> 10).
+                *cu = (((-38 * r - 74 * g + 112 * bl + 512) >> 10) + 128).clamp(0, 255) as u8;
+                *cv = (((112 * r - 94 * g - 18 * bl + 512) >> 10) + 128).clamp(0, 255) as u8;
             }
+        }
+    }
+
+    impl I420 {
+        pub fn planes(&self) -> (&[u8], &[u8], &[u8]) {
+            let n = self.width * self.height;
+            (&self.data[..n], &self.data[n..n + n / 4], &self.data[n + n / 4..])
         }
     }
 
@@ -163,24 +192,47 @@ mod color {
         }
     }
 
-    /// Convert decoded planes to RGBA.
-    pub fn to_rgba(src: &impl openh264::formats::YUVSource, out: &mut [u8]) {
+    /// Convert decoded planes to RGBA, bands of rows on several threads.
+    pub fn to_rgba(src: &impl openh264::formats::YUVSource, out: &mut [u8], threads: usize) {
         let (w, h) = src.dimensions();
-        let (sy, su, sv) = src.strides();
-        let (yp, up, vp) = (src.y(), src.u(), src.v());
-        for row in 0..h {
-            for col in 0..w {
-                let c = (yp[row * sy + col] as i32 - 16) * 298;
-                let d = up[row / 2 * su + col / 2] as i32 - 128;
-                let e = vp[row / 2 * sv + col / 2] as i32 - 128;
-                let o = (row * w + col) * 4;
-                out[o] = ((c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
-                out[o + 1] = ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
-                out[o + 2] = ((c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
-                out[o + 3] = 255;
+        let strides = src.strides();
+        let planes = (src.y(), src.u(), src.v());
+        let band = (h / 2).div_ceil(threads.max(1)).max(1) * 2;
+        if threads <= 1 {
+            band_to_rgba(planes, strides, w, 0, out);
+            return;
+        }
+        std::thread::scope(|sc| {
+            for (i, rows) in out.chunks_mut(band * w * 4).enumerate() {
+                sc.spawn(move || band_to_rgba(planes, strides, w, i * band, rows));
+            }
+        });
+    }
+
+    fn band_to_rgba((yp, up, vp): (&[u8], &[u8], &[u8]), (sy, su, sv): (usize, usize, usize), w: usize, first_row: usize, out: &mut [u8]) {
+        for (r, orow) in out.chunks_exact_mut(w * 4).enumerate() {
+            let row = first_row + r;
+            let yrow = &yp[row * sy..][..w];
+            let urow = &up[row / 2 * su..][..w.div_ceil(2)];
+            let vrow = &vp[row / 2 * sv..][..w.div_ceil(2)];
+            for (col, o) in orow.chunks_exact_mut(4).enumerate() {
+                let c = (yrow[col] as i32 - 16) * 298;
+                let d = urow[col / 2] as i32 - 128;
+                let e = vrow[col / 2] as i32 - 128;
+                o[0] = ((c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+                o[1] = ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+                o[2] = ((c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+                o[3] = 255;
             }
         }
     }
+}
+
+/// How many threads to split work on a `pixels`-sized frame across: about
+/// one per megapixel, up to 4 (or the cores there are).
+fn threads_for(pixels: usize) -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    (pixels / 900_000 + 1).min(4).min(cores).max(1)
 }
 
 pub struct EncodedFrame {
@@ -202,124 +254,226 @@ pub trait VideoDecoder: Send {
     fn decode(&mut self, data: &[u8]) -> Result<Option<RgbaImage>>;
 }
 
-pub struct H264Encoder {
-    enc: Encoder,
-    width: u32,
-    height: u32,
-    fps: f32,
-    bitrate: u32,
-    yuv: color::I420,
-    rebuild: bool,
-    /// The encoder sets itself up on its first frame; options apply after that.
-    started: bool,
-}
-
-fn config(bitrate: u32, fps: f32) -> EncoderConfig {
-    EncoderConfig::new()
-        .usage_type(UsageType::ScreenContentRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .set_bitrate_bps(bitrate)
-        .max_frame_rate(fps)
-        .enable_skip_frame(true)
-}
-
 /// Quantizer range. Left unset, OpenH264's screen-content mode clamps it to
 /// 26–35, so no amount of bitrate can make text sharper than QP 26; with
 /// this range the bitrate decides.
 const MIN_QP: i32 = 10;
 const MAX_QP: i32 = 42;
 
-/// A ready encoder with our QP range.
-fn build_encoder(width: u32, height: u32, bitrate: u32, fps: f32) -> Result<Encoder> {
-    let mut enc = Encoder::with_api_config(OpenH264API::from_source(), config(bitrate, fps))?;
-    // The crate sets OpenH264 up on the first frame, so encode a blank one
-    // (and throw it away) before adjusting parameters it doesn't expose.
-    enc.encode(&color::I420::new(width as usize, height as usize))?;
-    // SAFETY: Get/SetOption with SVC_ENCODE_PARAM_EXT read and write an
-    // SEncParamExt that only needs to live for the call.
-    unsafe {
-        let api = enc.raw_api();
-        let mut p = openh264_sys2::SEncParamExt::default();
-        if api.get_option(openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&mut p as *mut openh264_sys2::SEncParamExt).cast()) == 0 {
+/// OpenH264's encoder through its C interface (the safe wrapper hides the
+/// quantizer range and re-initialises on every bitrate change).
+struct RawEncoder {
+    ptr: *mut sys::ISVCEncoder,
+    api: sys::source::APILoader,
+    info: Box<sys::SFrameBSInfo>,
+}
+
+// The encoder is only ever used from one thread at a time.
+unsafe impl Send for RawEncoder {}
+
+use openh264_sys2 as sys;
+
+/// Call a method on the encoder's C++ vtable.
+macro_rules! vcall {
+    ($p:expr, $f:ident $(, $a:expr)*) => {
+        ((**$p).$f.expect(stringify!($f)))($p $(, $a)*)
+    };
+}
+
+impl RawEncoder {
+    fn new(width: u32, height: u32, fps: f32, bitrate: u32) -> Result<Self> {
+        let api = sys::source::APILoader::new();
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: plain FFI calls on an encoder we own; every pointer passed
+        // lives for the duration of its call.
+        unsafe {
+            if api.WelsCreateSVCEncoder(&mut ptr) != 0 || ptr.is_null() {
+                bail!("could not create the video encoder");
+            }
+            let enc = Self { ptr, api, info: Box::default() };
+            // (C enum types vary by platform, hence the casts.)
+            #[allow(clippy::unnecessary_cast)]
+            let mut quiet = sys::WELS_LOG_QUIET as i32;
+            vcall!(ptr, SetOption, sys::ENCODER_OPTION_TRACE_LEVEL, (&mut quiet as *mut i32).cast());
+            let mut p = sys::SEncParamExt::default();
+            vcall!(ptr, GetDefaultParams, &mut p);
+            p.iUsageType = sys::SCREEN_CONTENT_REAL_TIME;
+            p.iPicWidth = width as i32;
+            p.iPicHeight = height as i32;
+            p.iTargetBitrate = bitrate as i32;
+            p.iMaxBitrate = sys::UNSPECIFIED_BIT_RATE as i32;
+            p.iRCMode = sys::RC_BITRATE_MODE;
+            p.fMaxFrameRate = fps;
+            p.bEnableFrameSkip = true;
+            p.bEnableDenoise = false;
             p.iMinQp = MIN_QP;
             p.iMaxQp = MAX_QP;
-            let rc = api.set_option(openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&mut p as *mut openh264_sys2::SEncParamExt).cast());
+            p.uiIntraPeriod = 0;
+            p.iSpatialLayerNum = 1;
+            p.iTemporalLayerNum = 1;
+            // Screen-content mode encodes on one thread whatever this says;
+            // `StripedEncoder` gets its parallelism by running several.
+            p.iMultipleThreadIdc = 1;
+            let l = &mut p.sSpatialLayers[0];
+            l.iVideoWidth = width as i32;
+            l.iVideoHeight = height as i32;
+            l.fFrameRate = fps;
+            l.iSpatialBitrate = bitrate as i32;
+            l.iMaxSpatialBitrate = sys::UNSPECIFIED_BIT_RATE as i32;
+            let rc = vcall!(ptr, InitializeExt, &p);
             if rc != 0 {
-                tracing::warn!("could not set the video quality range (OpenH264 error {rc})");
+                bail!("could not start the video encoder at {width}x{height} (OpenH264 error {rc})");
             }
+            let mut fmt = sys::videoFormatI420;
+            vcall!(ptr, SetOption, sys::ENCODER_OPTION_DATAFORMAT, (&mut fmt as *mut sys::EVideoFormatType).cast());
+            Ok(enc)
         }
     }
-    // The first real frame must be a keyframe.
-    enc.force_intra_frame();
-    Ok(enc)
+
+    /// Encode a frame; `None` when the encoder skipped it.
+    fn encode(&mut self, yuv: &color::I420, millis: i64) -> Result<Option<EncodedFrame>> {
+        let (y, u, v) = yuv.planes();
+        let w = yuv.width as i32;
+        #[allow(clippy::unnecessary_cast)]
+        let pic = sys::SSourcePicture {
+            iColorFormat: sys::videoFormatI420 as i32,
+            iStride: [w, w / 2, w / 2, 0],
+            pData: [y.as_ptr() as *mut u8, u.as_ptr() as *mut u8, v.as_ptr() as *mut u8, std::ptr::null_mut()],
+            iPicWidth: w,
+            iPicHeight: yuv.height as i32,
+            uiTimeStamp: millis,
+        };
+        // SAFETY: the planes outlive the call and the encoder only reads
+        // them; the output buffers it points `info` at stay valid until the
+        // next call, and we copy out of them right away.
+        unsafe {
+            let rc = vcall!(self.ptr, EncodeFrame, &pic, &mut *self.info);
+            if rc != 0 {
+                bail!("video encoder failed (OpenH264 error {rc})");
+            }
+            let info = &*self.info;
+            if info.eFrameType == sys::videoFrameTypeSkip || info.eFrameType == sys::videoFrameTypeInvalid {
+                return Ok(None);
+            }
+            let mut data = Vec::with_capacity(info.iFrameSizeInBytes.max(0) as usize);
+            for layer in &info.sLayerInfo[..info.iLayerNum.max(0) as usize] {
+                let lens = std::slice::from_raw_parts(layer.pNalLengthInByte, layer.iNalCount.max(0) as usize);
+                let size: i32 = lens.iter().sum();
+                data.extend_from_slice(std::slice::from_raw_parts(layer.pBsBuf, size.max(0) as usize));
+            }
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let keyframe = info.eFrameType == sys::videoFrameTypeIDR || info.eFrameType == sys::videoFrameTypeI;
+            Ok(Some(EncodedFrame { data, keyframe }))
+        }
+    }
+
+    fn force_keyframe(&mut self) {
+        // SAFETY: FFI call on our encoder.
+        unsafe {
+            vcall!(self.ptr, ForceIntraFrame, true);
+        }
+    }
+
+    /// Change the bitrate in place; false if the encoder refused.
+    fn set_bitrate(&mut self, bps: u32) -> bool {
+        let mut info = sys::SBitrateInfo { iLayer: sys::SPATIAL_LAYER_ALL, iBitrate: bps as i32 };
+        // SAFETY: SetOption with ENCODER_OPTION_BITRATE reads an SBitrateInfo
+        // that only needs to live for the call.
+        unsafe { vcall!(self.ptr, SetOption, sys::ENCODER_OPTION_BITRATE, (&mut info as *mut sys::SBitrateInfo).cast()) == 0 }
+    }
+}
+
+impl Drop for RawEncoder {
+    fn drop(&mut self) {
+        // SAFETY: the encoder was created by WelsCreateSVCEncoder and is not
+        // used after this.
+        unsafe {
+            vcall!(self.ptr, Uninitialize);
+            self.api.WelsDestroySVCEncoder(self.ptr);
+        }
+    }
+}
+
+pub struct H264Encoder {
+    enc: RawEncoder,
+    width: u32,
+    height: u32,
+    fps: f32,
+    bitrate: u32,
+    /// Threads for colour conversion.
+    threads: usize,
+    yuv: color::I420,
+    started: std::time::Instant,
 }
 
 impl H264Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
+        Self::with_threads(width, height, fps, bitrate_bps, threads_for(width as usize * height as usize))
+    }
+
+    /// `threads` is how many threads convert each frame's colours.
+    pub fn with_threads(width: u32, height: u32, fps: u32, bitrate_bps: u32, threads: usize) -> Result<Self> {
         if width % 2 != 0 || height % 2 != 0 || width == 0 || height == 0 {
             bail!("video size must be even and non-zero, got {width}x{height}");
         }
+        if width.max(height) > MAX_SIZE.0 || width.min(height) > MAX_SIZE.1 {
+            bail!("video size {width}x{height} is over H.264's limit of {}x{}", MAX_SIZE.0, MAX_SIZE.1);
+        }
         let fps = fps as f32;
         Ok(Self {
-            enc: build_encoder(width, height, bitrate_bps, fps)?,
+            enc: RawEncoder::new(width, height, fps, bitrate_bps)?,
             width,
             height,
             fps,
             bitrate: bitrate_bps,
+            threads,
             yuv: color::I420::new(width as usize, height as usize),
-            rebuild: false,
-            started: false,
+            started: std::time::Instant::now(),
         })
     }
 }
+
+impl H264Encoder {
+    /// Encode tightly packed RGBA rows of this encoder's size.
+    fn encode_rgba(&mut self, rgba: &[u8]) -> Result<Option<EncodedFrame>> {
+        if rgba.len() != (self.width * self.height * 4) as usize {
+            bail!("frame has {} bytes, encoder is {}x{}", rgba.len(), self.width, self.height);
+        }
+        self.yuv.read_rgba(rgba, self.threads);
+        let millis = self.started.elapsed().as_millis() as i64;
+        self.enc.encode(&self.yuv, millis)
+    }
+}
+
+/// The biggest picture the encoder takes (H.264 level 5.2), either way round.
+pub const MAX_SIZE: (u32, u32) = (3840, 2160);
 
 impl VideoEncoder for H264Encoder {
     fn encode(&mut self, img: &RgbaImage) -> Result<Option<EncodedFrame>> {
         if (img.width, img.height) != (self.width, self.height) {
             bail!("frame is {}x{}, encoder is {}x{}", img.width, img.height, self.width, self.height);
         }
-        if self.rebuild {
-            // OpenH264's safe API has no runtime bitrate setter; a new
-            // encoder starts with a keyframe, which is what we want anyway.
-            self.enc = build_encoder(self.width, self.height, self.bitrate, self.fps)?;
-            self.rebuild = false;
-            self.started = false;
-        }
-        self.yuv.read_rgba(&img.data);
-        let bs = self.enc.encode(&self.yuv)?;
-        self.started = true;
-        let kind = bs.frame_type();
-        if matches!(kind, FrameType::Skip | FrameType::Invalid) {
-            return Ok(None);
-        }
-        let data = bs.to_vec();
-        if data.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(EncodedFrame { data, keyframe: matches!(kind, FrameType::IDR | FrameType::I) }))
+        self.encode_rgba(&img.data)
     }
 
     fn request_keyframe(&mut self) {
-        self.enc.force_intra_frame();
+        self.enc.force_keyframe();
     }
 
     fn set_bitrate(&mut self, bps: u32) {
-        let bps = bps.clamp(300_000, 80_000_000);
+        let bps = bps.clamp(300_000, 120_000_000);
         if (bps as f64 - self.bitrate as f64).abs() / self.bitrate as f64 <= 0.05 {
             return;
         }
         self.bitrate = bps;
-        if !self.started {
-            self.rebuild = true;
-            return;
-        }
-        // Change it in place: rebuilding would cost a keyframe each time.
-        let mut info = openh264_sys2::SBitrateInfo { iLayer: openh264_sys2::SPATIAL_LAYER_ALL, iBitrate: bps as i32 };
-        // SAFETY: SetOption with ENCODER_OPTION_BITRATE takes a pointer to an
-        // SBitrateInfo that only needs to live for the call.
-        let rc = unsafe { self.enc.raw_api().set_option(openh264_sys2::ENCODER_OPTION_BITRATE, (&mut info as *mut openh264_sys2::SBitrateInfo).cast()) };
-        if rc != 0 {
-            self.rebuild = true;
+        if !self.enc.set_bitrate(bps) {
+            // Start afresh at the new rate (with a keyframe) rather than
+            // carry on at the old one.
+            if let Ok(e) = RawEncoder::new(self.width, self.height, self.fps, bps) {
+                self.enc = e;
+            }
         }
     }
 
@@ -336,6 +490,19 @@ impl H264Decoder {
     pub fn new() -> Result<Self> {
         Ok(Self { dec: Decoder::new()? })
     }
+
+    /// Decode into `out` (RGBA, `threads` converting) when the picture is
+    /// `expect` sized; returns the decoded size, or `None` while the decoder
+    /// needs more data. A different size is an error.
+    fn decode_into(&mut self, data: &[u8], expect: (u32, u32), out: &mut [u8], threads: usize) -> Result<Option<(u32, u32)>> {
+        let Some(yuv) = self.dec.decode(data)? else { return Ok(None) };
+        let (w, h) = yuv.dimensions();
+        if (w as u32, h as u32) != expect {
+            bail!("decoded {w}x{h}, expected {}x{}", expect.0, expect.1);
+        }
+        color::to_rgba(&yuv, out, threads);
+        Ok(Some(expect))
+    }
 }
 
 impl VideoDecoder for H264Decoder {
@@ -343,10 +510,13 @@ impl VideoDecoder for H264Decoder {
         let Some(yuv) = self.dec.decode(data)? else { return Ok(None) };
         let (w, h) = yuv.dimensions();
         let mut img = RgbaImage::new(w as u32, h as u32);
-        color::to_rgba(&yuv, &mut img.data);
+        color::to_rgba(&yuv, &mut img.data, threads_for(w * h));
         Ok(Some(img))
     }
 }
+
+mod striped;
+pub use striped::{StripedDecoder, StripedEncoder};
 
 /// Suggested starting bitrate for a resolution at `fps`.
 pub fn default_bitrate(width: u32, height: u32, fps: u32) -> u32 {
@@ -453,9 +623,9 @@ mod tests {
             px.copy_from_slice(&[c[0], c[1], c[2], 255]);
         }
         let mut yuv = color::I420::new(16, 16);
-        yuv.read_rgba(&img.data);
+        yuv.read_rgba(&img.data, 2);
         let mut back = vec![0u8; img.data.len()];
-        color::to_rgba(&yuv, &mut back);
+        color::to_rgba(&yuv, &mut back, 2);
         for (a, b) in img.data.iter().zip(&back) {
             assert!((*a as i32 - *b as i32).abs() <= 3, "{a} vs {b}");
         }

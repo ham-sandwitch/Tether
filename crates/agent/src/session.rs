@@ -397,6 +397,8 @@ fn handle_control(inner: &Arc<Inner>, s: &Arc<PeerSession>, m: Control) {
         Control::RemoteStats { lost_frames, .. } => remote::on_stats(s, lost_frames),
         Control::RemoteResize { session, max_width, max_height } => remote::on_resize(s, session, max_width, max_height),
         Control::RemoteStatus { session, note } => remote::on_status(inner, s, session, note),
+        Control::RemoteDisplays { session, displays, current } => remote::on_displays(s, session, displays, current),
+        Control::RemoteSwitch { session, display } => remote::on_switch(s, session, display),
         Control::KvmEnter { x, y, home } => {
             if perms.kvm {
                 crate::kvm::on_enter(inner, s, x, y, home);
