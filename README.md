@@ -69,7 +69,9 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the tests on Linux, Windows and
 
 ### Releasing
 
-The app checks `https://api.github.com/repos/ham-sandwitch/Tether/releases/latest` once a day (and from **Settings → Check for updates**). When the latest release is newer than the running version, it shows a banner linking to the release page. To publish a release, set the same new version in `Cargo.toml` (`workspace.package.version`) and `app/src-tauri/tauri.conf.json`, then push to `main`. When that version has no release yet, CI builds the installers and publishes them as release `v<version>`, creating the tag (it takes 15–30 minutes). Pushing a `v*` tag, or creating a release on github.com, also works; CI refuses if the tag doesn't match the app version.
+The app checks `https://api.github.com/repos/ham-sandwitch/Tether/releases/latest` once a day (and from **Settings → Check for updates**). When the latest release is newer than the running version, it shows a banner with **Install and restart**: the app downloads the installer for its platform, checks it against the signing key built into the app (Tauri's updater), installs it and restarts. The update files and their signatures are listed in `latest.json` on each release.
+
+CI signs the update files with the key in the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; the matching public key is `plugins.updater.pubkey` in `tauri.conf.json`. Without the secrets the installers are still built, but the release can't be installed from inside the app. Keep a copy of the private key somewhere safe: installed copies only accept updates signed with it. To publish a release, set the same new version in `Cargo.toml` (`workspace.package.version`) and `app/src-tauri/tauri.conf.json`, then push to `main`. When that version has no release yet, CI builds the installers and publishes them as release `v<version>`, creating the tag (it takes 15–30 minutes). Pushing a `v*` tag, or creating a release on github.com, also works; CI refuses if the tag doesn't match the app version.
 
 `tetherd` is a headless agent with a text console, useful for debugging:
 

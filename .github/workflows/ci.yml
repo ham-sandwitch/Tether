@@ -53,15 +53,32 @@ jobs:
           node-version: 22
       - run: npm ci
         working-directory: app
-      - run: npx tauri build ${{ matrix.args }}
+      # In-app updates: with the signing key (repository secret
+      # TAURI_SIGNING_PRIVATE_KEY, plus _PASSWORD) the build also makes signed
+      # update files. Without it (forks, pull requests) it skips them.
+      - name: Build
+        shell: bash
         working-directory: app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npx tauri build ${{ matrix.args }}
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; building without in-app update files"
+            npx tauri build ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          fi
       - uses: actions/upload-artifact@v5
         with:
           name: tether-${{ matrix.os }}
           path: |
             target/release/bundle/msi/*.msi
             target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.exe.sig
             target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
 
   release:
@@ -110,7 +127,28 @@ jobs:
         env:
           TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          files=$(find dist -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' \))
+          # The app's updater reads latest.json from the latest release: the
+          # version plus a signed download for each platform.
+          ver=${TAG#v}
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          exe=$(find dist -name '*-setup.exe' | head -1)
+          app=$(find dist -name '*.app.tar.gz' | head -1)
+          if [ -n "$exe" ] && [ -f "$exe.sig" ] && [ -n "$app" ] && [ -f "$app.sig" ]; then
+            mac="dist/Tether_${ver}_universal.app.tar.gz"
+            mv "$app" "$mac"; mv "$app.sig" "$mac.sig"
+            jq -n --arg v "$ver" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --arg win_url "$base/$(basename "$exe")" --rawfile win_sig "$exe.sig" \
+              --arg mac_url "$base/$(basename "$mac")" --rawfile mac_sig "$mac.sig" \
+              '{version: $v, pub_date: $date, notes: "See the release page for what changed.",
+                platforms: {
+                  "windows-x86_64": {url: $win_url, signature: ($win_sig | rtrimstr("\n"))},
+                  "darwin-aarch64": {url: $mac_url, signature: ($mac_sig | rtrimstr("\n"))},
+                  "darwin-x86_64": {url: $mac_url, signature: ($mac_sig | rtrimstr("\n"))}}}' > dist/latest.json
+            cat dist/latest.json
+          else
+            echo "::warning::no signed update files; this release can't be installed from inside the app"
+          fi
+          files=$(find dist -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name latest.json \))
           echo "$files"
           # The release may already exist if it was created on github.com
           # (which also creates the tag); then just attach the installers.

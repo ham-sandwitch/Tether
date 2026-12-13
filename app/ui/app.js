@@ -380,10 +380,12 @@ function renderBanners() {
   if (state.update) {
     const u = state.update;
     box.append(h("div", { class: "banner info" },
-      h("span", {}, `Tether ${u.version} is available (you have ${u.current}).`),
-      h("div", { class: "row" },
-        h("button", { class: "small primary", onclick: () => openRelease(u.url) }, "Download"),
-        h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))));
+      h("span", {}, u.status || `Tether ${u.version} is available (you have ${u.current}).`),
+      u.installing ? "" : h("div", { class: "row" },
+        h("button", { class: "small primary", onclick: installUpdate }, u.failed ? "Try again" : "Install and restart"),
+        u.failed
+          ? h("button", { class: "small ghost", onclick: () => openRelease(u.url) }, "Download page")
+          : h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))));
   }
   if (state.firewallOk === false && !state.firewallDismissed) {
     box.append(h("div", { class: "banner info" },
@@ -645,6 +647,32 @@ function openRelease(url) {
   if (T.opener?.openUrl) T.opener.openUrl(url);
   else invoke("plugin:opener|open_url", { url });
 }
+
+// Download, verify, install and restart, all inside the app (the updater
+// checks the download against the signing key built into Tether).
+async function installUpdate() {
+  const u = state.update;
+  if (!u || u.installing) return;
+  Object.assign(u, { installing: true, failed: false, status: `Downloading Tether ${u.version}…` });
+  renderBanners();
+  try {
+    await invoke("install_update");
+    // On success the app restarts and this line is never reached.
+  } catch (e) {
+    Object.assign(u, { installing: false, failed: true, status: `Couldn't install the update: ${e}` });
+    renderBanners();
+  }
+}
+
+T.event.listen("update-progress", ({ payload: p }) => {
+  const u = state.update;
+  if (!u?.installing) return;
+  const mb = (n) => (n / 1048576).toFixed(1);
+  u.status = p.total
+    ? (p.downloaded >= p.total ? "Installing… Tether will restart by itself." : `Downloading Tether ${u.version}… ${Math.floor(100 * p.downloaded / p.total)}%`)
+    : `Downloading Tether ${u.version}… ${mb(p.downloaded)} MB`;
+  renderBanners();
+});
 
 async function checkForUpdate(manual) {
   const status = $("#update-status");

@@ -258,6 +258,44 @@ async fn restart_app(app: AppHandle, agent: State<'_, Agent>) -> CmdResult<()> {
     app.restart();
 }
 
+#[derive(Clone, Serialize)]
+struct UpdateProgress {
+    downloaded: u64,
+    total: Option<u64>,
+}
+
+/// Download the latest release, check its signature, install it and restart.
+/// Progress is sent to the window as `update-progress` events.
+#[tauri::command]
+async fn install_update(app: AppHandle, agent: State<'_, Agent>) -> CmdResult<()> {
+    use tauri_plugin_updater::UpdaterExt;
+    let update = app
+        .updater()
+        .map_err(err)?
+        .check()
+        .await
+        .map_err(err)?
+        .ok_or("This version can't be installed from inside Tether. Download it from the release page instead.")?;
+    tracing::info!("installing update {}", update.version);
+    let mut downloaded = 0u64;
+    let progress = app.clone();
+    let bytes = update
+        .download(
+            |chunk, total| {
+                downloaded += chunk as u64;
+                let _ = progress.emit("update-progress", UpdateProgress { downloaded, total });
+            },
+            || {},
+        )
+        .await
+        .map_err(err)?;
+    // Close connections and release the ports before the files are replaced
+    // (on Windows the installer also closes this process).
+    agent.shutdown().await;
+    update.install(bytes).map_err(err)?;
+    app.restart();
+}
+
 /// Open the System Settings pane for a macOS privacy permission.
 #[tauri::command]
 fn open_privacy_settings(pane: String) -> CmdResult<()> {
@@ -425,6 +463,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .setup(move |app| {
             let agent = tauri::async_runtime::block_on(Agent::start(cfg))?;
@@ -521,6 +560,7 @@ fn main() {
             speed_test,
             fix_mac_permission,
             restart_app,
+            install_update,
             allow_firewall,
             log_path,
         ])
