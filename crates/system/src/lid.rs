@@ -56,16 +56,29 @@ mod imp {
         }
     }
 
+    /// What the rule lets the user run without a password.
+    fn allowed() -> String {
+        format!("NOPASSWD: {PMSET} -a disablesleep 0, {PMSET} -a disablesleep 1")
+    }
+
     pub fn installed() -> bool {
-        // -l with a command answers whether sudo would allow it, -n never prompts.
+        // List the user's rules and look for ours; -n never prompts. Asking
+        // about the one command (`sudo -n -l pmset ...`) isn't enough: once
+        // any other app has a no-password rule, it says yes to everything an
+        // administrator could run *with* a password.
         Command::new("/usr/bin/sudo")
-            .args(["-n", "-l", PMSET, "-a", "disablesleep", "1"])
+            .args(["-n", "-l"])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
+            .output()
+            .map(|o| o.status.success() && lists_rule(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or(false)
+    }
+
+    fn lists_rule(listing: &str) -> bool {
+        // sudo wraps long rules over several lines.
+        let one_line = listing.split_whitespace().collect::<Vec<_>>().join(" ");
+        one_line.contains(&allowed())
     }
 
     fn user() -> Result<String> {
@@ -79,7 +92,7 @@ mod imp {
     }
 
     pub fn install() -> Result<()> {
-        let rule = format!("{} ALL=(root) NOPASSWD: {PMSET} -a disablesleep 0, {PMSET} -a disablesleep 1", user()?);
+        let rule = format!("{} ALL=(root) {}", user()?, allowed());
         // Written and checked as root, under a name with a dot (sudo skips
         // those), then moved into place, so a bad rule never goes live and
         // nothing the user can write is trusted on the way.
@@ -125,6 +138,19 @@ mod imp {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["SleepDisabled", "1"]))
             .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::lists_rule;
+
+        #[test]
+        fn only_our_rule_counts_as_installed() {
+            let other = "User a may run the following commands on mac:\n    (ALL) ALL\n    (root) NOPASSWD: /usr/local/x/smc -k CH0B -w 02\n";
+            assert!(!lists_rule(other));
+            let ours = format!("{other}    (root) NOPASSWD: /usr/bin/pmset -a disablesleep 0,\n        /usr/bin/pmset -a disablesleep 1\n");
+            assert!(lists_rule(&ours));
+        }
     }
 }
 
