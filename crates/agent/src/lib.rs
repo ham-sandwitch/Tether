@@ -145,6 +145,8 @@ pub(crate) struct Inner {
     pub viewer_command: Option<(PathBuf, Vec<String>)>,
     pub info: Mutex<DeviceInfo>,
     pub features: backends::FeatureHandles,
+    /// How notification reading started: (status, detail).
+    pub notifications_status: Mutex<Option<(String, Option<String>)>>,
     pub kvm: kvm::KvmState,
     pub shut_down: std::sync::atomic::AtomicBool,
     /// The runtime the agent was started on. Synchronous methods enter it so
@@ -237,6 +239,7 @@ impl Agent {
             pairing: Mutex::new(None),
             remote_requests: Mutex::new(HashMap::new()),
             features: backends::FeatureHandles::default(),
+            notifications_status: Mutex::new(None),
             backends: cfg.backends,
             viewer_command: cfg.viewer_command,
             info: Mutex::new(info),
@@ -283,6 +286,12 @@ impl Agent {
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// How notification reading started, as in [`AgentEvent::NotificationsStatus`]
+    /// (which is sent during [`Agent::start`], before anyone can subscribe).
+    pub fn notifications_status(&self) -> Option<(String, Option<String>)> {
+        self.inner.notifications_status.lock().unwrap().clone()
     }
 
     pub fn device_id(&self) -> String {
@@ -546,12 +555,33 @@ impl Agent {
 
 /// Run a speed test and save the result on the paired peer.
 pub(crate) async fn speed_test(inner: &Arc<Inner>, peer_id: &str, millis: u32) -> Result<LinkStats> {
-    let s = inner.session(peer_id).context("device is offline")?;
-    let link = speed::run(&s, millis).await?;
+    let mut s = inner.session(peer_id).context("device is offline")?;
+    let link = match speed::run(&s, millis).await {
+        Ok(l) => l,
+        // The connection went away during the test (the other computer
+        // restarted Tether, say). Test the one that takes its place.
+        Err(e) if s.conn.close_reason().is_some() => {
+            s = replacement(inner, &s, Duration::from_secs(5)).await.ok_or(e)?;
+            speed::run(&s, millis).await?
+        }
+        Err(e) => return Err(e),
+    };
     tracing::info!(peer = %s.name(), "speed test: down {:.0} Mbit/s, up {:.0} Mbit/s, {} ms", link.down_mbps, link.up_mbps, link.rtt_ms);
     inner.store.lock().unwrap().update(peer_id, |p| p.link = Some(link))?;
     inner.emit(AgentEvent::PeersChanged);
     Ok(link)
+}
+
+/// The live session that takes over from `old`, if one is set up in time.
+async fn replacement(inner: &Inner, old: &Arc<session::PeerSession>, within: Duration) -> Option<Arc<session::PeerSession>> {
+    let deadline = Instant::now() + within;
+    loop {
+        let new = inner.session(&old.peer_id).filter(|s| !Arc::ptr_eq(s, old) && s.conn.close_reason().is_none());
+        if new.is_some() || Instant::now() >= deadline {
+            return new;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A random id that survives the trip through JavaScript, whose numbers are

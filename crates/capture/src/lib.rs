@@ -173,7 +173,9 @@ mod imp {
         let (info, geo) = describe(&m)?;
         // No pointer in the picture: the viewer shows its own, which moves
         // instantly instead of a network round trip behind.
-        let opts = VideoRecorderOptions::default().fps(fps).captures_cursor(false).channel_capacity(2);
+        // Tether's own window belongs in the picture: xcap leaves it out by
+        // default on macOS, yet clicks on that spot would still land on it.
+        let opts = VideoRecorderOptions::default().fps(fps).captures_cursor(false).excludes_own_windows(false).channel_capacity(2);
         let (recorder, frames) = m.video_recorder_with_options(opts)?;
         recorder.start()?;
         Ok(Box::new(XcapSource { _recorder: recorder, frames, info, geo }))

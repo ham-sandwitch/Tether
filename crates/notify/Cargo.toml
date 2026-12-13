@@ -11,7 +11,7 @@ tether-proto = { version = "0.1.0", path = "../proto" }
 tracing = "0.1.44"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel"] }
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel", "Win32_System_WinRT"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }

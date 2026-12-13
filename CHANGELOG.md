@@ -15,6 +15,15 @@ Tether: what they'll notice, and anything they need to do.
 - Privacy mode: "Cover its screen while I view it" blacks out a Windows PC's own monitors while you view it.
 - "Record what I view" saves each viewing session as an MP4 in Recordings in the downloads folder.
 
+## 0.1.9
+
+Update both computers to get every fix. 0.1.9 still connects to 0.1.8, so you can update one at a time.
+
+- **Windows notifications sync again.** Tether couldn't read notifications on Windows, so none were sent to the other computer. If Windows doesn't allow it, Settings now says so. Notifications that came from the other computer are no longer sent back to it.
+- **Faster reconnect after Tether restarts or crashes.** The other computer could refuse the restarted one for up to 15 seconds because it was still holding the old connection. It now notices and switches within about a second. A speed test interrupted this way finishes on the new connection.
+- **Opening Tether on a Mac shows its window again.** After closing the window, clicking Tether in the Dock brought it forward with no window.
+- **Tether's own window is visible when you view a Mac.** It was left out of the picture, although clicks there still reached it.
+
 ## 0.1.8
 
 Update both computers: 0.1.8 can't connect to 0.1.7 or older.

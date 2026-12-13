@@ -235,6 +235,7 @@ fn start_notifications(inner: &Arc<Inner>) {
         tether_notify::ListenerStatus::NeedsPermission(d) => ("needs_permission", Some(d.clone())),
         tether_notify::ListenerStatus::Unsupported(d) => ("unsupported", Some(d.clone())),
     };
+    *inner.notifications_status.lock().unwrap() = Some((s.into(), detail.clone()));
     inner.emit(AgentEvent::NotificationsStatus { status: s.into(), detail });
     if status != tether_notify::ListenerStatus::Running {
         return;

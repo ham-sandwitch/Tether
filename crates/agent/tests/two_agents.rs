@@ -362,6 +362,48 @@ async fn speed_test_measures_and_is_remembered() {
     a.speed_test(&idb).await.unwrap();
 }
 
+/// One computer's Tether is killed and started again, so it never says
+/// goodbye. The other must take it back at once, not call it a duplicate of
+/// the dead connection until that times out (15 s), and a speed test caught
+/// in between must finish on the new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_peer_is_taken_back_at_once() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let a_addr = a.local_addr().unwrap();
+    // B runs on its own runtime, so it can vanish without closing anything.
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (dir, f) = (db.path().to_path_buf(), fakes.clone());
+    let b = rt.spawn(async move { agent(&dir, &f).await }).await.unwrap();
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+
+    rt.shutdown_background();
+    std::mem::forget(b);
+    assert!(online(&a, &idb), "A can't know yet");
+    let a = Arc::new(a);
+    let test = tokio::spawn({
+        let (a, idb) = (a.clone(), idb.clone());
+        async move { a.speed_test(&idb).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let b2 = agent(db.path(), &fakes).await;
+    let t = std::time::Instant::now();
+    // B also dials by itself soon after starting; whichever attempt loses
+    // reports an error, so only the outcome counts.
+    let _ = b2.connect(a_addr).await;
+    wait_for("B back online", || online(&b2, &ida)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(online(&a, &idb) && online(&b2, &ida), "dropped after reconnecting");
+    assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+    let link = tokio::time::timeout(Duration::from_secs(12), test).await.expect("speed test hung").unwrap().unwrap();
+    assert!(link.down_mbps > 10.0 && link.up_mbps > 10.0, "{link:?}");
+}
+
 /// Both devices connect to each other at the same moment (e.g. both just
 /// restarted). They must settle on one connection, not drop both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

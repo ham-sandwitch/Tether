@@ -14,7 +14,7 @@ use tether_net::{tls, Connector, LanConnector, PairedPeer, Permissions};
 use tether_proto::{
     read_frame, write_frame, ClipboardItem, Control, DeviceInfo, DisplayInfo, InputEvent, StreamKind, VideoChunk, PROTOCOL_VERSION,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub struct PeerSession {
     pub peer_id: String,
@@ -35,6 +35,8 @@ pub struct PeerSession {
     pointer_residual: Mutex<(f32, f32)>,
     /// The peer's screens, as it described them when connecting.
     displays: Mutex<Vec<DisplayInfo>>,
+    /// The last ping the peer answered.
+    pong: watch::Sender<u64>,
 }
 
 impl PeerSession {
@@ -55,6 +57,21 @@ impl PeerSession {
         write_frame(&mut s, item).await?;
         s.finish()?;
         Ok(())
+    }
+
+    /// Whether the peer still answers on this connection. A connection whose
+    /// other end crashed looks open until it times out, 15 seconds later.
+    async fn responds(&self, within: Duration) -> bool {
+        let n = rand::random::<u64>() | 1;
+        let mut pong = self.pong.subscribe();
+        if self.send(Control::Ping(n)).is_err() {
+            return false;
+        }
+        let answered = tokio::select! {
+            r = tokio::time::timeout(within, pong.wait_for(|v| *v == n)) => matches!(r, Ok(Ok(_))),
+            _ = self.conn.closed() => false,
+        };
+        answered
     }
 
     pub fn is_viewing(&self) -> bool {
@@ -103,6 +120,10 @@ pub async fn dial(inner: &Arc<Inner>, addrs: Vec<SocketAddr>) -> Result<()> {
     Ok(())
 }
 
+/// How long the old connection gets to answer when its peer connects again.
+/// Under the 1 s after which a restarted peer tries again by itself.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+
 fn check_version(v: u16) -> Result<()> {
     if v != PROTOCOL_VERSION {
         bail!("the other device runs an incompatible version of Tether (protocol {v}, this is {PROTOCOL_VERSION}); update both");
@@ -135,6 +156,16 @@ async fn handle_incoming(inner: &Arc<Inner>, incoming: quinn::Incoming) -> Resul
             if let Err(e) = check_version(version) {
                 let _ = write_frame(&mut send, &Control::Error(e.to_string())).await;
                 return Err(e);
+            }
+            // A peer that connects again has usually lost its end of the old
+            // connection (it crashed, was killed or changed networks). Don't
+            // turn it away in favour of a connection nobody is on.
+            let old = inner.session(&peer.id);
+            if let Some(old) = old.filter(|s| alive(&s.conn)) {
+                if !old.responds(PROBE_TIMEOUT).await {
+                    tracing::info!(peer = %old.name(), "the old connection is dead; using the new one");
+                    old.conn.close(0u32.into(), b"replaced");
+                }
             }
             write_frame(&mut send, &Control::Hello { version: PROTOCOL_VERSION, device: inner.device_info() }).await?;
             register(inner, conn, peer, device, send, recv, false);
@@ -268,6 +299,7 @@ fn register(
         speed_busy: AtomicBool::new(false),
         pointer_residual: Mutex::new((0.0, 0.0)),
         displays: Mutex::new(device.displays.clone()),
+        pong: watch::Sender::new(0),
     });
     {
         let mut sessions = inner.sessions.lock().unwrap();
@@ -356,7 +388,9 @@ fn handle_control(inner: &Arc<Inner>, s: &Arc<PeerSession>, m: Control) {
         Control::Ping(n) => {
             let _ = s.send(Control::Pong(n));
         }
-        Control::Pong(_) => {}
+        Control::Pong(n) => {
+            s.pong.send_replace(n);
+        }
         Control::System(action) => {
             if !perms.system_actions {
                 let _ = s.send(Control::SystemResult {
