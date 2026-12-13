@@ -288,8 +288,11 @@ mod tests {
         let f = enc.encode_rgba(&img, true).unwrap().expect("first frame");
         assert!(f.keyframe);
         assert_eq!(&f.data[..4], &[0, 0, 0, 1]);
-        // SPS comes first.
-        assert_eq!(f.data[4] & 0x1f, 7);
+        // SPS comes first, after an optional access unit delimiter
+        // (NVIDIA's encoder starts each frame with one).
+        let units = split_annexb(&f.data);
+        let first = units.iter().find(|u| !u.is_empty() && u[0] & 0x1f != 9).expect("a NAL unit");
+        assert_eq!(first[0] & 0x1f, 7);
         let p = enc.encode_rgba(&img, false).unwrap();
         if let Some(p) = p {
             assert!(!p.keyframe);
