@@ -32,6 +32,8 @@ pub struct HostHandle {
     resize: Arc<Mutex<Option<(u32, u32)>>>,
     /// The viewer asked for another screen.
     switch: Arc<Mutex<Option<u32>>>,
+    /// Privacy mode's cover over this computer's screens, while asked for.
+    pub privacy: Arc<Mutex<Option<tether_system::PrivacyCover>>>,
 }
 
 /// What the viewer asks for: the user's quality choice for this device, or
@@ -137,6 +139,12 @@ pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) ->
 }
 
 pub fn on_accepted(inner: Arc<Inner>, s: Arc<PeerSession>, session_id: u32, width: u32, height: u32) {
+    if inner.permissions(&s.peer_id).view_privacy {
+        let (i, p) = (inner.clone(), s.peer_id.clone());
+        inner.rt.spawn(async move {
+            let _ = crate::share::send(&i, &p, tether_proto::ShareItem::Privacy(true)).await;
+        });
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     let (notes_tx, notes_rx) = mpsc::unbounded_channel();
     let (stop, reason, notify_peer) = {
@@ -452,6 +460,9 @@ fn host_loop(
     let bitrate = Arc::new(AtomicU32::new(start));
     let resize = Arc::new(Mutex::new(None));
     let switch = Arc::new(Mutex::new(None));
+    // Dropped with this loop, so the cover never outlives the session.
+    let privacy: Arc<Mutex<Option<tether_system::PrivacyCover>>> = Arc::new(Mutex::new(None));
+    let _privacy_owner = ClearOnDrop(privacy.clone());
     *s.host.lock().unwrap() = Some(HostHandle {
         session_id,
         geometry: source.geometry(),
@@ -463,6 +474,7 @@ fn host_loop(
         fps,
         resize: resize.clone(),
         switch: switch.clone(),
+        privacy: privacy.clone(),
     });
     s.send(Control::RemoteAccepted { session: session_id, width: w, height: h })?;
     // Sound goes with the picture, for as long as this loop runs.
@@ -571,6 +583,35 @@ fn host_loop(
         }
     }
     Ok(())
+}
+
+/// Clears the privacy cover when the hosting loop ends, however it ends.
+struct ClearOnDrop(Arc<Mutex<Option<tether_system::PrivacyCover>>>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+/// The viewer turned privacy mode on or off.
+pub fn on_privacy(s: &Arc<PeerSession>, on: bool) {
+    let Some(cell) = s.host.lock().unwrap().as_ref().map(|h| h.privacy.clone()) else { return };
+    if !on {
+        *cell.lock().unwrap() = None;
+        return;
+    }
+    if cell.lock().unwrap().is_some() {
+        return;
+    }
+    let msg = format!("This computer is being used from {}. Tether will uncover the screen when they finish.", s.name());
+    match tether_system::cover_screens(&msg) {
+        Ok(c) => *cell.lock().unwrap() = Some(c),
+        Err(e) => {
+            tracing::info!("privacy mode: {e:#}");
+            let _ = s.send(Control::RemoteStatus { session: s.host.lock().unwrap().as_ref().map_or(0, |h| h.session_id), note: Some(format!("privacy mode is off: {e}")) });
+        }
+    }
 }
 
 /// Start sending this computer's sound to the viewer; stops when the

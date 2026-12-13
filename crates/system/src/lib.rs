@@ -2,6 +2,8 @@
 //! the display awake, and running the user's hook commands.
 
 mod awake;
+mod privacy;
+pub use privacy::{cover_screens, PrivacyCover};
 pub use awake::{keep_awake, open_url, run_hook_command, AwakeGuard};
 
 use anyhow::{bail, Result};

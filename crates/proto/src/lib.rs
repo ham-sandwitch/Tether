@@ -300,6 +300,9 @@ pub enum ShareItem {
     Text(String),
     /// Press a media or volume key there (play/pause, next, volume...).
     MediaKey(crate::input::Key),
+    /// From a viewer: cover (or uncover) the host's own screens while the
+    /// view lasts, so people beside it can't watch (privacy mode).
+    Privacy(bool),
 }
 
 /// About 10 ms of interleaved 16-bit PCM.

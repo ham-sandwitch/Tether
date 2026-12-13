@@ -55,6 +55,8 @@ pub fn receive(inner: &Arc<Inner>, s: &Arc<PeerSession>, item: ShareItem) {
                 inner.features.inject(InjectMsg { ev: InputEvent::Key { key, down }, target: None, after: None });
             }
         }
+        // Only the peer viewing this computer, which it already allowed.
+        ShareItem::Privacy(on) => crate::remote::on_privacy(s, on),
         other => tracing::info!(peer = %s.name(), "ignored {other:?}: not allowed"),
     }
 }

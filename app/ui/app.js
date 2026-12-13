@@ -359,6 +359,7 @@ function peerCard(p) {
   const screen = group("When I view it", "g-view",
     qualitySelect(p),
     viewSizeSelect(p),
+    permToggle(p, "view_privacy", "Cover its screen while I view it (Windows PCs)"),
     h("div", { class: "row speed" },
       h("span", { class: "small muted grow" }, linkText(p)),
       h("button", { class: "small", disabled: !online || state.testing.has(p.id), onclick: () => runSpeedTest(p) }, "Test speed")));

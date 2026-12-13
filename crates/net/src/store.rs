@@ -72,6 +72,9 @@ pub struct Permissions {
     /// When viewing *this peer's* screen: fit it to the window or show it
     /// pixel for pixel.
     pub view_size: ViewSize,
+    /// When viewing *this peer's* screen: cover its own screens meanwhile
+    /// (privacy mode; Windows hosts only).
+    pub view_privacy: bool,
 }
 
 impl Default for Permissions {
@@ -91,6 +94,7 @@ impl Default for Permissions {
             layout: None,
             view_quality_kbps: 0,
             view_size: ViewSize::Fit,
+            view_privacy: false,
         }
     }
 }
