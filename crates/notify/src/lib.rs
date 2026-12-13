@@ -9,7 +9,8 @@
 //!   the format in any release.
 
 use anyhow::Result;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 use tether_proto::Notification;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,12 +35,48 @@ pub fn start_listener(tx: mpsc::Sender<LocalEvent>) -> ListenerStatus {
 /// Show a notification that came from `device`.
 pub fn show(device: &str, n: &Notification) -> Result<()> {
     let mut nn = notify_rust::Notification::new();
-    nn.summary(&if n.title.is_empty() { n.app.clone() } else { n.title.clone() });
+    let title = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
+    nn.summary(&title);
     let body = if n.title.is_empty() { n.body.clone() } else { format!("{}\n{}", n.app, n.body) };
     nn.body(body.trim());
     nn.subtitle(&format!("from {device}"));
+    remember_shown(&title, &body);
     nn.show()?;
     Ok(())
+}
+
+/// Notifications [`show`] posted lately, as (title, body, when). The listener
+/// sees those too; sending them on would bounce each one between the
+/// computers forever.
+static SHOWN: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
+
+/// How long after showing a notification the listener may come across it.
+const SHOWN_FOR: Duration = Duration::from_secs(60);
+
+/// The systems lay out line breaks differently, so compare words only.
+fn words(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn remember_shown(title: &str, body: &str) {
+    let mut shown = SHOWN.lock().unwrap();
+    shown.retain(|(_, _, at)| at.elapsed() < SHOWN_FOR);
+    shown.push((words(title), words(body), Instant::now()));
+}
+
+/// Whether [`show`] posted this one. Each shown notification matches once.
+fn shown_by_us(n: &Notification) -> bool {
+    let (title, body) = (words(&n.title), words(&n.body));
+    let mut shown = SHOWN.lock().unwrap();
+    shown.retain(|(_, _, at)| at.elapsed() < SHOWN_FOR);
+    // Windows puts the "from …" line in front of the body.
+    match shown.iter().position(|(t, b, _)| *t == title && body.ends_with(b.as_str())) {
+        Some(i) => {
+            shown.remove(i);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Tracks which ids have been seen so each poll reports only what changed.
@@ -58,7 +95,7 @@ impl Diff {
         let mut out = Vec::new();
         if self.primed {
             for n in current {
-                if !self.seen.contains(&n.id) {
+                if !self.seen.contains(&n.id) && !shown_by_us(&n) {
                     out.push(LocalEvent::Posted(n));
                 }
             }
@@ -80,6 +117,7 @@ mod imp {
     use super::*;
     use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
     use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
     fn read(n: &UserNotification) -> windows::core::Result<Notification> {
         let id = n.Id()?.to_string();
@@ -119,27 +157,100 @@ mod imp {
                 "Allow Tether under Settings › Privacy & security › Notifications › Let apps access your notifications".into(),
             );
         }
+        // Report a listener that can't read as such, rather than as running.
+        match spawn_reader(tx).recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Err(e)) => ListenerStatus::Unsupported(format!("Windows didn't let Tether read notifications: {e}")),
+            _ => ListenerStatus::Running,
+        }
+    }
+
+    /// Poll for notifications on a thread of its own, and report how the
+    /// first read went. The listener can only be used from the COM apartment
+    /// it was created in, and the caller may be a UI thread (a single-threaded
+    /// apartment), so the thread creates its own.
+    fn spawn_reader(tx: mpsc::Sender<LocalEvent>) -> mpsc::Receiver<windows::core::Result<()>> {
+        let (first_tx, first_rx) = mpsc::channel();
         std::thread::spawn(move || {
+            // SAFETY: called once, at the start of a thread we own.
+            let listener = match unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.and_then(|_| UserNotificationListener::Current()) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::warn!("reading notifications failed: {e}");
+                    let _ = first_tx.send(Err(e));
+                    return;
+                }
+            };
+            let fetch = || -> windows::core::Result<Vec<Notification>> {
+                let list = listener.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
+                Ok(list.into_iter().filter_map(|n| read(&n).ok()).collect())
+            };
+            let mut first = fetch();
+            // Windows may still be starting up when Tether starts at login.
+            for _ in 0..3 {
+                if first.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                first = fetch();
+            }
             let mut diff = Diff::default();
+            match first {
+                Ok(list) => {
+                    diff.update(list);
+                    let _ = first_tx.send(Ok(()));
+                }
+                Err(e) => {
+                    tracing::warn!("reading notifications failed: {e}");
+                    let _ = first_tx.send(Err(e));
+                    return;
+                }
+            }
+            // Log a failure once, not on every poll.
+            let mut failing = false;
             loop {
-                let list = listener
-                    .GetNotificationsAsync(NotificationKinds::Toast)
-                    .and_then(|op| op.join())
-                    .map(|v| v.into_iter().filter_map(|n| read(&n).ok()).collect::<Vec<_>>());
-                match list {
+                std::thread::sleep(POLL);
+                match fetch() {
                     Ok(list) => {
+                        failing = false;
                         for ev in diff.update(list) {
                             if tx.send(ev).is_err() {
                                 return;
                             }
                         }
                     }
-                    Err(e) => tracing::warn!("reading notifications failed: {e}"),
+                    Err(e) => {
+                        if !failing {
+                            tracing::warn!("reading notifications failed: {e}");
+                        }
+                        failing = true;
+                    }
                 }
-                std::thread::sleep(POLL);
             }
         });
-        ListenerStatus::Running
+        first_rx
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
+
+        /// The desktop app starts the listener on its UI thread.
+        #[test]
+        fn reads_when_started_from_a_ui_thread() {
+            let first = std::thread::spawn(|| {
+                unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+                spawn_reader(mpsc::channel().0).recv_timeout(std::time::Duration::from_secs(30)).expect("no answer")
+            })
+            .join()
+            .unwrap();
+            // Reading may not be allowed on this machine, but the listener
+            // must never be used from the wrong thread.
+            const RPC_E_WRONG_THREAD: windows::core::HRESULT = windows::core::HRESULT(0x8001010Eu32 as i32);
+            if let Err(e) = first {
+                assert_ne!(e.code(), RPC_E_WRONG_THREAD, "{e}");
+            }
+        }
     }
 }
 
@@ -251,6 +362,24 @@ mod tests {
 
     fn n(id: &str) -> Notification {
         Notification { id: id.into(), app: "A".into(), title: "t".into(), body: "b".into(), icon_png: None, timestamp_ms: 0 }
+    }
+
+    #[test]
+    fn notifications_from_the_other_computer_are_not_sent_back() {
+        let mut d = Diff::default();
+        d.update(vec![]);
+        remember_shown("Lunch?", "Messages\nAt noon");
+        let read = |id: &str| Notification {
+            id: id.into(),
+            app: "Windows PowerShell".into(),
+            title: "Lunch?".into(),
+            body: "from Mac\nMessages\nAt noon".into(),
+            icon_png: None,
+            timestamp_ms: 0,
+        };
+        assert!(d.update(vec![read("1")]).is_empty());
+        // Only the one we showed is held back.
+        assert_eq!(d.update(vec![read("1"), read("2")]), vec![LocalEvent::Posted(read("2"))]);
     }
 
     #[test]

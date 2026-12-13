@@ -137,6 +137,8 @@ pub(crate) struct Inner {
     pub viewer_command: Option<(PathBuf, Vec<String>)>,
     pub info: Mutex<DeviceInfo>,
     pub features: backends::FeatureHandles,
+    /// How notification reading started: (status, detail).
+    pub notifications_status: Mutex<Option<(String, Option<String>)>>,
     pub kvm: kvm::KvmState,
     pub shut_down: std::sync::atomic::AtomicBool,
     /// The runtime the agent was started on. Synchronous methods enter it so
@@ -229,6 +231,7 @@ impl Agent {
             pairing: Mutex::new(None),
             remote_requests: Mutex::new(HashMap::new()),
             features: backends::FeatureHandles::default(),
+            notifications_status: Mutex::new(None),
             backends: cfg.backends,
             viewer_command: cfg.viewer_command,
             info: Mutex::new(info),
@@ -275,6 +278,12 @@ impl Agent {
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// How notification reading started, as in [`AgentEvent::NotificationsStatus`]
+    /// (which is sent during [`Agent::start`], before anyone can subscribe).
+    pub fn notifications_status(&self) -> Option<(String, Option<String>)> {
+        self.inner.notifications_status.lock().unwrap().clone()
     }
 
     pub fn device_id(&self) -> String {

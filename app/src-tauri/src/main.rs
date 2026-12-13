@@ -28,6 +28,8 @@ struct AppState {
     peers: Vec<PeerView>,
     os: tether_proto::Os,
     displays: Vec<tether_proto::DisplayInfo>,
+    /// Why notifications from this computer can't be read, if they can't.
+    notify_problem: Option<String>,
 }
 
 #[tauri::command]
@@ -39,6 +41,7 @@ fn get_state(agent: State<'_, Agent>) -> CmdResult<AppState> {
         peers: agent.peers(),
         os: tether_proto::Os::current(),
         displays: agent.displays(),
+        notify_problem: agent.notifications_status().filter(|(s, _)| s != "running").map(|(s, d)| d.unwrap_or(s)),
     })
 }
 
