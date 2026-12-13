@@ -5,6 +5,7 @@
 //! calls its methods from the UI, and shows the [`AgentEvent`]s it emits.
 
 mod backends;
+mod clipfiles;
 mod kvm;
 mod remote;
 mod session;

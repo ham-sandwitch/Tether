@@ -7,9 +7,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tether_capture::{DisplayGeometry, ScreenSource};
-use tether_clipboard::{ClipboardBackend, ClipboardSync};
+use tether_clipboard::{ClipboardBackend, ClipboardSync, Copied};
 use tether_input::InputInjector;
-use tether_proto::{ClipboardItem, Control, DisplayInfo, InputEvent, Notification, SystemAction};
+use tether_proto::{ClipboardContent, ClipboardItem, Control, DisplayInfo, InputEvent, Notification, SystemAction};
 
 type Factory<T> = Arc<dyn Fn() -> Result<T> + Send + Sync>;
 type ScreenFactory = Arc<dyn Fn(Option<u32>, u32) -> Result<Box<dyn ScreenSource>> + Send + Sync>;
@@ -61,9 +61,22 @@ pub struct InjectMsg {
     pub after: Option<Box<dyn FnOnce() + Send>>,
 }
 
+/// Messages for the clipboard thread.
+pub enum ClipIn {
+    /// Text or an image from a peer.
+    Item(ClipboardItem),
+    /// A peer copied files and they're being fetched.
+    Expect([u8; 32]),
+    /// Those files arrived here: put them on the clipboard, unless something
+    /// else was copied in the meantime.
+    Files { hash: [u8; 32], paths: Vec<std::path::PathBuf> },
+}
+
 #[derive(Default)]
 pub struct FeatureHandles {
-    pub clipboard_in: Mutex<Option<mpsc::Sender<ClipboardItem>>>,
+    pub clipboard_in: Mutex<Option<mpsc::Sender<ClipIn>>>,
+    /// Files copied here, for peers to fetch.
+    pub offered: crate::clipfiles::Offered,
     pub inject: Mutex<Option<mpsc::Sender<InjectMsg>>>,
 }
 
@@ -75,8 +88,12 @@ impl FeatureHandles {
     }
 
     pub fn apply_clipboard(&self, item: ClipboardItem) {
+        self.clipboard(ClipIn::Item(item));
+    }
+
+    pub fn clipboard(&self, m: ClipIn) {
         if let Some(tx) = self.clipboard_in.lock().unwrap().as_ref() {
-            let _ = tx.send(item);
+            let _ = tx.send(m);
         }
     }
 }
@@ -122,7 +139,7 @@ fn start_injector(inner: &Arc<Inner>) {
 }
 
 fn start_clipboard(inner: &Arc<Inner>, factory: Factory<Box<dyn ClipboardBackend>>, rt: tokio::runtime::Handle) {
-    let (tx, rx) = mpsc::channel::<ClipboardItem>();
+    let (tx, rx) = mpsc::channel::<ClipIn>();
     *inner.features.clipboard_in.lock().unwrap() = Some(tx);
     let weak = Arc::downgrade(inner);
     std::thread::Builder::new()
@@ -136,19 +153,35 @@ fn start_clipboard(inner: &Arc<Inner>, factory: Factory<Box<dyn ClipboardBackend
                 }
             };
             let mut sync = ClipboardSync::new();
+            // Files being fetched from a peer, and what this clipboard held then.
+            let mut expecting: Option<([u8; 32], Option<[u8; 32]>)> = None;
             loop {
                 match rx.recv_timeout(Duration::from_millis(300)) {
-                    Ok(item) => {
+                    Ok(ClipIn::Item(item)) => {
+                        expecting = None;
                         if let Err(e) = sync.apply(cb.as_mut(), &item) {
                             tracing::debug!("applying clipboard failed: {e}");
                         }
                         continue;
                     }
+                    Ok(ClipIn::Expect(hash)) => {
+                        expecting = Some((hash, sync.last()));
+                        continue;
+                    }
+                    Ok(ClipIn::Files { hash, paths }) => {
+                        if expecting == Some((hash, sync.last())) {
+                            if let Err(e) = sync.apply_files(cb.as_mut(), &paths) {
+                                tracing::warn!("putting files on the clipboard failed: {e}");
+                            }
+                        }
+                        expecting = None;
+                        continue;
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                let item = match sync.poll(cb.as_mut()) {
-                    Ok(Some(i)) => i,
+                let copied = match sync.poll(cb.as_mut()) {
+                    Ok(Some(c)) => c,
                     Ok(None) => continue,
                     Err(e) => {
                         tracing::debug!("reading clipboard failed: {e}");
@@ -156,6 +189,22 @@ fn start_clipboard(inner: &Arc<Inner>, factory: Factory<Box<dyn ClipboardBackend
                     }
                 };
                 let Some(inner) = weak.upgrade() else { return };
+                let item = match copied {
+                    Copied::Item(item) => item,
+                    // Copies fetched from a peer stay with this computer.
+                    Copied::Files { paths, .. } if paths.iter().any(|p| crate::clipfiles::is_cached(&inner, p)) => continue,
+                    Copied::Files { hash, paths } => match tether_clipboard::list_files(&paths, crate::clipfiles::MAX_FILES) {
+                        Ok(list) if !list.entries.is_empty() => {
+                            inner.features.offered.add(hash, list.sources);
+                            ClipboardItem { hash, content: ClipboardContent::Files(list.entries) }
+                        }
+                        Ok(_) => continue,
+                        Err(e) => {
+                            tracing::info!("not offering copied files: {e:#}");
+                            continue;
+                        }
+                    },
+                };
                 for s in crate::session::all(&inner) {
                     if inner.permissions(&s.peer_id).clipboard {
                         let item = item.clone();

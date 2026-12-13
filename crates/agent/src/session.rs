@@ -422,7 +422,9 @@ async fn accept_uni(inner: Arc<Inner>, s: Arc<PeerSession>) {
             match read_kind(&mut r).await {
                 Ok(StreamKind::Clipboard) => {
                     if let Ok(Some(item)) = read_frame::<_, ClipboardItem>(&mut r).await {
-                        if inner.permissions(&s.peer_id).clipboard {
+                        if let tether_proto::ClipboardContent::Files(entries) = item.content {
+                            crate::clipfiles::on_offer(&inner, &s, item.hash, entries);
+                        } else if inner.permissions(&s.peer_id).clipboard {
                             inner.features.apply_clipboard(item);
                         }
                     }
@@ -473,6 +475,7 @@ async fn accept_bi(inner: Arc<Inner>, s: Arc<PeerSession>) {
         tokio::spawn(async move {
             match read_kind(&mut recv).await {
                 Ok(StreamKind::File) => receive_file(&inner, &s, send, recv).await,
+                Ok(StreamKind::ClipboardFetch) => crate::clipfiles::serve(&inner, &s, send, recv).await,
                 Ok(StreamKind::SpeedTest) => {
                     if let Err(e) = crate::speed::respond(&s, send, recv).await {
                         tracing::debug!("speed test: {e:#}");

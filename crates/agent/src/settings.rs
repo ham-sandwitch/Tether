@@ -15,6 +15,9 @@ pub struct Settings {
     pub muted_apps: Vec<String>,
     /// Remote desktop frame rate.
     pub remote_fps: u32,
+    /// Files copied on another computer are fetched for pasting up to this
+    /// many megabytes per copy.
+    pub clipboard_files_max_mb: u32,
 }
 
 fn default_name() -> String {
@@ -38,7 +41,7 @@ impl Default for Settings {
         let download_dir = directories::UserDirs::new()
             .and_then(|u| u.download_dir().map(|d| d.join("Tether")))
             .unwrap_or_else(|| std::env::temp_dir().join("Tether"));
-        Self { device_name: default_name(), download_dir, muted_apps: Vec::new(), remote_fps: 30 }
+        Self { device_name: default_name(), download_dir, muted_apps: Vec::new(), remote_fps: 30, clipboard_files_max_mb: 500 }
     }
 }
 

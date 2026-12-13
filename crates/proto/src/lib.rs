@@ -49,6 +49,16 @@ pub enum StreamKind {
     /// filler bytes one way, then a [`SpeedTestResult`] back when the
     /// responder was the receiver.
     SpeedTest = 6,
+    /// Fetch one file of a copied file list (bidirectional): a [`ClipboardFetch`]
+    /// from the opener, then a file transfer as for [`StreamKind::File`].
+    ClipboardFetch = 7,
+}
+
+/// Which copied file to send: entry `index` of the list with `hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFetch {
+    pub hash: [u8; 32],
+    pub index: u32,
 }
 
 /// Which way the filler bytes of a speed test flow.
@@ -83,6 +93,7 @@ impl TryFrom<u8> for StreamKind {
             4 => Self::File,
             5 => Self::Input,
             6 => Self::SpeedTest,
+            7 => Self::ClipboardFetch,
             o => return Err(ProtoError::UnknownStream(o)),
         })
     }
@@ -228,6 +239,17 @@ pub enum ClipboardContent {
     Text(String),
     /// RGBA8 pixels.
     Image { width: u32, height: u32, rgba: Vec<u8> },
+    /// Files copied on the sending computer. The receiver fetches each one
+    /// with [`StreamKind::ClipboardFetch`]; the item's hash names the list.
+    Files(Vec<FileEntry>),
+}
+
+/// One copied file. `path` is relative to the copied items, `/`-separated,
+/// starting with the copied file or folder's name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub path: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

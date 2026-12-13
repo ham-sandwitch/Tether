@@ -15,17 +15,27 @@ use tether_proto::{ClipboardContent, DisplayInfo, InputEvent, Key, SystemAction}
 #[derive(Clone, Default)]
 struct Fakes {
     clipboard: Arc<Mutex<Option<ClipboardContent>>>,
+    /// Files on the fake clipboard (copied in a file manager).
+    clip_files: Arc<Mutex<Option<Vec<PathBuf>>>>,
     injected: Arc<Mutex<Vec<InputEvent>>>,
     actions: Arc<Mutex<Vec<SystemAction>>>,
 }
 
-struct SharedClipboard(Arc<Mutex<Option<ClipboardContent>>>);
+struct SharedClipboard(Arc<Mutex<Option<ClipboardContent>>>, Arc<Mutex<Option<Vec<PathBuf>>>>);
 impl ClipboardBackend for SharedClipboard {
     fn read(&mut self) -> Result<Option<ClipboardContent>> {
         Ok(self.0.lock().unwrap().clone())
     }
     fn write(&mut self, c: &ClipboardContent) -> Result<()> {
         *self.0.lock().unwrap() = Some(c.clone());
+        *self.1.lock().unwrap() = None;
+        Ok(())
+    }
+    fn read_files(&mut self) -> Result<Option<Vec<PathBuf>>> {
+        Ok(self.1.lock().unwrap().clone())
+    }
+    fn write_files(&mut self, paths: &[PathBuf]) -> Result<()> {
+        *self.1.lock().unwrap() = Some(paths.to_vec());
         Ok(())
     }
 }
@@ -41,8 +51,9 @@ impl InputInjector for SharedInjector {
 
 fn backends(f: &Fakes) -> Backends {
     let (cb, inj, act) = (f.clipboard.clone(), f.injected.clone(), f.actions.clone());
+    let files = f.clip_files.clone();
     Backends {
-        clipboard: Some(Arc::new(move || Ok(Box::new(SharedClipboard(cb.clone())) as Box<dyn ClipboardBackend>))),
+        clipboard: Some(Arc::new(move || Ok(Box::new(SharedClipboard(cb.clone(), files.clone())) as Box<dyn ClipboardBackend>))),
         injector: Arc::new(move || Ok(Box::new(SharedInjector(inj.clone())) as Box<dyn InputInjector>)),
         screen: Arc::new(|_, fps| Ok(Box::new(TestPattern::new(320, 240, fps)) as Box<dyn ScreenSource>)),
         displays: Arc::new(|| {
@@ -441,4 +452,67 @@ async fn arranged_screens_mirror_on_the_other_computer() {
     assert_eq!(mirrored(), Some(tether_net::Layout { dx: -640, dy: -100 }));
     // Sharing stays B's own choice.
     assert!(!b.peers().into_iter().find(|p| p.id == ida).unwrap().permissions.unwrap().kvm);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copied_files_paste_on_the_other_computer() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (fa, fb) = (Fakes::default(), Fakes::default());
+    *fa.clipboard.lock().unwrap() = Some(ClipboardContent::Text("start".into()));
+    *fb.clipboard.lock().unwrap() = Some(ClipboardContent::Text("start".into()));
+    let a = agent(da.path(), &fa).await;
+    let b = agent(db.path(), &fb).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await; // first clipboard poll
+
+    // A folder with a subfolder, and a loose file, copied in A's file manager.
+    let src = da.path().join("src");
+    std::fs::create_dir_all(src.join("Holiday/raw")).unwrap();
+    let big: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(src.join("Holiday/beach.jpg"), &big).unwrap();
+    std::fs::write(src.join("Holiday/raw/beach.cr3"), b"raw bytes").unwrap();
+    std::fs::write(src.join("notes.txt"), b"remember sunscreen").unwrap();
+    let mut events = b.subscribe();
+    *fa.clip_files.lock().unwrap() = Some(vec![src.join("Holiday"), src.join("notes.txt")]);
+
+    let done = next_event(&mut events, |e| matches!(e, AgentEvent::FileFinished { name, .. } if name.starts_with("Clipboard"))).await;
+    let AgentEvent::FileFinished { name, error, incoming, .. } = done else { unreachable!() };
+    assert_eq!((name.as_str(), error, incoming), ("Clipboard: 3 files", None, true));
+    wait_for("files on B's clipboard", || fb.clip_files.lock().unwrap().is_some()).await;
+    let pasted = fb.clip_files.lock().unwrap().clone().unwrap();
+    assert_eq!(pasted.len(), 2);
+    assert!(pasted[0].ends_with("Holiday") && pasted[1].ends_with("notes.txt"), "{pasted:?}");
+    assert!(!pasted[0].starts_with(da.path()), "B pastes its own copies");
+    assert_eq!(std::fs::read(pasted[0].join("beach.jpg")).unwrap(), big);
+    assert_eq!(std::fs::read(pasted[0].join("raw/beach.cr3")).unwrap(), b"raw bytes");
+    assert_eq!(std::fs::read(&pasted[1]).unwrap(), b"remember sunscreen");
+
+    // B doesn't offer them back to A.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(fa.clip_files.lock().unwrap().as_ref().unwrap()[0], src.join("Holiday"));
+    assert!(!std::fs::read_dir(da.path()).unwrap().any(|e| e.unwrap().file_name() == "clipboard-cache"));
+
+    // Over the size limit: nothing is fetched, and B says why.
+    let mut s = b.settings();
+    s.clipboard_files_max_mb = 1;
+    b.set_settings(s).unwrap();
+    std::fs::write(src.join("other.txt"), vec![0u8; 1_500_000]).unwrap();
+    *fa.clip_files.lock().unwrap() = Some(vec![src.join("other.txt")]);
+    let e = next_event(&mut events, |e| matches!(e, AgentEvent::Error { .. })).await;
+    assert!(format!("{e:?}").contains("too big"), "{e:?}");
+
+    // With files turned off for A, copies from A aren't fetched.
+    let mut p = b.peers().into_iter().find(|p| p.id == ida).unwrap().permissions.unwrap();
+    p.files = false;
+    b.set_permissions(&ida, p).unwrap();
+    let mut s = b.settings();
+    s.clipboard_files_max_mb = 500;
+    b.set_settings(s).unwrap();
+    std::fs::write(src.join("third.txt"), b"y").unwrap();
+    *fa.clip_files.lock().unwrap() = Some(vec![src.join("third.txt")]);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(fb.clip_files.lock().unwrap().as_ref().unwrap()[0].ends_with("Holiday"));
 }

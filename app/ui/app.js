@@ -615,11 +615,14 @@ function fillSettings() {
   f.download_dir.value = s.download_dir;
   f.remote_fps.value = String(s.remote_fps);
   f.muted_apps.value = s.muted_apps.join("\n");
+  f.clipboard_files_max_mb.value = String(s.clipboard_files_max_mb ?? 500);
 }
 $("#settings").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   const settings = {
+    ...state.settings,
+    clipboard_files_max_mb: Number(f.clipboard_files_max_mb.value),
     device_name: f.device_name.value.trim(),
     download_dir: f.download_dir.value.trim(),
     remote_fps: Number(f.remote_fps.value),
@@ -780,6 +783,7 @@ T.event.listen("agent", ({ payload: ev }) => {
       state.transfers.set(ev.transfer_id, { ...t, ...ev, finished: true });
       renderTransfers();
       if (ev.error) toast(`${ev.name}: ${ev.error}`, 6000);
+      else if (ev.incoming && ev.name.startsWith("Clipboard: ")) toast(`Ready to paste: ${ev.name.slice(11)}`);
       else if (ev.incoming) toast(`Received ${ev.name}`);
       break;
     }

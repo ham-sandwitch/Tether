@@ -4,7 +4,7 @@ Tether links your Windows and Mac computers on the same network:
 
 - **Remote desktop, both ways.** View and control the other computer's screen from either side.
 - **Notification sync.** Notifications on one computer appear on the other.
-- **Clipboard sync.** Copy on one computer, paste on the other (text and images).
+- **Clipboard sync.** Copy on one computer, paste on the other: text, images, and files and folders copied in Explorer or Finder (fetched in the background, up to a size you choose in Settings).
 - **File transfer.** Drop files on a device to send them. Interrupted transfers resume, and every file is checked with SHA-256 when it arrives.
 - **Shared keyboard and mouse.** Arrange both computers' screens the way they sit on your desk, then move the pointer across to control the other computer with this keyboard and mouse, like a software KVM switch.
 - **Natural shortcuts.** Ctrl+C on a PC keyboard becomes ⌘C on the Mac (and back), along with word jumps, Home/End, Alt+Tab and Alt+F4. Scroll direction and pointer speed can be set per device.
@@ -107,7 +107,8 @@ Devices find each other with mDNS (`_tether._udp`) and, because routers and OS m
 - **H.264 patent licensing.** OpenH264 is compiled from source here, and Cisco's royalty-free H.264 patent coverage only applies to Cisco's own prebuilt binaries. Check this before distributing builds publicly. Alternatives are loading Cisco's binary at runtime (the `openh264` crate's `libloading` feature) or using the OS hardware encoders.
 - **Reserved shortcuts stay local.** While viewing, shortcuts the local OS reserves (Cmd+Tab, the Windows key, Ctrl+Alt+Del) act on the local computer. On Windows, the UAC secure desktop cannot be controlled remotely.
 - **Shared keyboard and mouse.** Only one linked device at a time. The return hotkey is Ctrl+Alt+Esc. The pointer crosses only where the arranged screens touch, as between monitors of one computer. Screen sizes are in each system's own pointer units, so a Mac's screen can look smaller than it is next to a high-resolution PC monitor.
-- **No audio, and no clipboard file copying.** Remote desktop has no audio. Use file transfer for copying files.
+- **No audio.** Remote desktop has no audio.
+- **Pasting files.** Files copied on the other computer can be pasted once they have arrived; the Transfers tab shows progress. More than 2,000 files in one copy are not offered. Use Send files for very large copies.
 - **LAN only.** There is no internet relay yet (see "Internet access later" above).
 - **No Apple or Microsoft signature.** The Mac app is signed with Tether's own certificate (see above), not an Apple Developer ID, so Gatekeeper needs right-click › Open the first time. Windows SmartScreen also shows a warning. Removing those warnings needs an Apple Developer ID (and notarization) and a Windows code-signing certificate.
 - **Key storage.** The device key is stored in the app's config folder (only your user account can read it), not in the OS keychain.
