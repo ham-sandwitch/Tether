@@ -4,6 +4,15 @@ Each release's notes are taken from its section here and shown on the
 release page and in Tether's update banner. Write them for the person using
 Tether: what they'll notice, and anything they need to do.
 
+## 0.1.6
+
+**Update both computers to 0.1.6:** they won't connect to 0.1.5.
+
+- **Control the Mac again, and know when you can't.** macOS ignores remote mouse and keyboard until Tether is allowed under Accessibility, which is why clicks did nothing on the Mac. The viewer window's title now says when that's the problem, the Mac shows a banner with a **Fix** button, and shared keyboard & mouse explains instead of doing nothing. On the Mac, click **Fix** and switch Tether on in the list that opens (if it's already on, remove it with **−** and add it again).
+- **Actual size view.** Set **Screen size when I view it** to **Actual size (pixel for pixel)** on a device card. The other screen is shown at its full resolution, one pixel per pixel. Push the pointer against the window's edge to scroll around it.
+- **Sharper Fit to window.** The other computer now streams at exactly the size of your viewer window and adjusts a moment after you resize it, so the picture is no longer scaled twice.
+- **Up to 100 Mbit/s.** A new **Maximum · 100 Mbit/s** quality for fast home networks, and Auto now goes up to 100 Mbit/s too. A fixed quality starts at full rate instead of building up to it.
+
 ## 0.1.5
 
 **Update both computers to 0.1.5:** they won't connect to older versions. Installing the update on one and then the other through the banner is enough.
