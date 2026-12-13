@@ -5851,6 +5851,7 @@ dependencies = [
  "fast_image_resize",
  "openh264",
  "openh264-sys2",
+ "tether-hwcodec",
  "tracing",
 ]
 
@@ -5863,6 +5864,14 @@ dependencies = [
  "tempfile",
  "tether-proto",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tether-hwcodec"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
  "tracing",
 ]
 

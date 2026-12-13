@@ -10,3 +10,4 @@ fast_image_resize = "5.1.4"
 openh264 = "0.6.5"
 openh264-sys2 = "0.6.6"
 tracing = "0.1.44"
+tether-hwcodec = { path = "../hwcodec" }

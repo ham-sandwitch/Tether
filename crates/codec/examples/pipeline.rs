@@ -25,7 +25,13 @@ fn main() {
     let frames: Vec<RgbaImage> = (0..30).map(|t| screen(w, h, t)).collect();
     let kbps: u32 = std::env::var("KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(25_000);
     let single = std::env::var("SINGLE").is_ok();
-    let mut enc: Box<dyn VideoEncoder> = if single { Box::new(H264Encoder::new(w, h, 30, kbps * 1000).unwrap()) } else { Box::new(StripedEncoder::new(w, h, 30, kbps * 1000).unwrap()) };
+    let mut enc: Box<dyn VideoEncoder> = if single {
+        Box::new(H264Encoder::new(w, h, 30, kbps * 1000).unwrap())
+    } else {
+        let e = StripedEncoder::new(w, h, 30, kbps * 1000).unwrap();
+        println!("{} stripes, {} encoder (TETHER_SOFTWARE_VIDEO=1 forces software)", e.stripe_count(), if e.is_hardware() { "hardware" } else { "software" });
+        Box::new(e)
+    };
     let mut dec: Box<dyn VideoDecoder> = if single { Box::new(H264Decoder::new().unwrap()) } else { Box::new(StripedDecoder::new().unwrap()) };
     let (mut te, mut td, mut bytes) = (Duration::ZERO, Duration::ZERO, 0usize);
     let mut n = 0;

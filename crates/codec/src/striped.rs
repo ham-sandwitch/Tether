@@ -43,10 +43,47 @@ pub fn stripes(h: u32, count: u32) -> Vec<(u32, u32)> {
     out
 }
 
+/// A stripe's encoder: the OS's hardware one when there is one, else OpenH264.
+enum StripeEnc {
+    Sw(H264Encoder),
+    Hw(tether_hwcodec::HwEncoder),
+}
+
+impl StripeEnc {
+    fn new(width: u32, height: u32, fps: u32, bitrate: u32, hardware: bool) -> Result<Self> {
+        if hardware {
+            match tether_hwcodec::HwEncoder::new(width, height, fps, bitrate) {
+                Ok(e) => return Ok(Self::Hw(e)),
+                Err(e) => tracing::debug!("hardware video unavailable: {e:#}"),
+            }
+        }
+        Ok(Self::Sw(H264Encoder::with_threads(width, height, fps, bitrate, 1)?))
+    }
+
+    fn set_bitrate(&mut self, bps: u32) {
+        match self {
+            Self::Sw(e) => e.set_bitrate(bps),
+            Self::Hw(e) => e.set_bitrate(bps),
+        }
+    }
+
+    fn encode_rgba(&mut self, px: &[u8], keyframe: bool) -> Result<Option<EncodedFrame>> {
+        match self {
+            Self::Sw(e) => {
+                if keyframe {
+                    e.request_keyframe();
+                }
+                e.encode_rgba(px)
+            }
+            Self::Hw(e) => Ok(e.encode_rgba(px, keyframe)?.map(|f| EncodedFrame { data: f.data, keyframe: f.keyframe })),
+        }
+    }
+}
+
 struct Stripe {
     y: u32,
     h: u32,
-    enc: H264Encoder,
+    enc: StripeEnc,
     /// The pixels it last encoded.
     last: Vec<u8>,
     /// Passes left re-encoding a still image to add detail.
@@ -62,10 +99,17 @@ pub struct StripedEncoder {
     fps: u32,
     bitrate: u32,
     stripes: Vec<Stripe>,
+    hardware: bool,
 }
 
 impl StripedEncoder {
+    /// Uses the hardware encoder when the system has one.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
+        Self::with_hardware(width, height, fps, bitrate_bps, true)
+    }
+
+    /// `hardware: false` always uses OpenH264.
+    pub fn with_hardware(width: u32, height: u32, fps: u32, bitrate_bps: u32, hardware: bool) -> Result<Self> {
         if width % 2 != 0 || height % 2 != 0 || width == 0 || height == 0 {
             bail!("video size must be even and non-zero, got {width}x{height}");
         }
@@ -77,10 +121,14 @@ impl StripedEncoder {
         let stripes = layout
             .into_iter()
             .map(|(y, h)| {
-                Ok(Stripe { y, h, enc: H264Encoder::with_threads(width, h, fps, share.max(300_000), 1)?, last: Vec::new(), refine_left: 0, tiny: 0, keyframe: true })
+                Ok(Stripe { y, h, enc: StripeEnc::new(width, h, fps, share.max(300_000), hardware)?, last: Vec::new(), refine_left: 0, tiny: 0, keyframe: true })
             })
-            .collect::<Result<_>>()?;
-        Ok(Self { width, height, fps, bitrate: bitrate_bps, stripes })
+            .collect::<Result<Vec<Stripe>>>()?;
+        let hardware = stripes.iter().all(|s| matches!(s.enc, StripeEnc::Hw(_)));
+        if hardware {
+            tracing::info!("encoding {width}x{height} on the hardware video encoder");
+        }
+        Ok(Self { width, height, fps, bitrate: bitrate_bps, stripes, hardware })
     }
 
     /// Whether a still image is still being sharpened: keep calling
@@ -92,6 +140,11 @@ impl StripedEncoder {
 
     pub fn stripe_count(&self) -> usize {
         self.stripes.len()
+    }
+
+    /// Whether every stripe is on the hardware encoder.
+    pub fn is_hardware(&self) -> bool {
+        self.hardware
     }
 }
 
@@ -142,10 +195,7 @@ impl VideoEncoder for StripedEncoder {
                     i,
                     sc.spawn(move || {
                         s.enc.set_bitrate(share);
-                        if s.keyframe {
-                            s.enc.request_keyframe();
-                        }
-                        s.enc.encode_rgba(px)
+                        s.enc.encode_rgba(px, s.keyframe)
                     }),
                 ));
             }
@@ -329,7 +379,7 @@ mod tests {
         let mut enc = StripedEncoder::new(w, h, 30, 4_000_000).unwrap();
         enc.stripes = stripes(h, 3)
             .into_iter()
-            .map(|(y, sh)| Stripe { y, h: sh, enc: H264Encoder::with_threads(w, sh, 30, 1_000_000, 1).unwrap(), last: Vec::new(), refine_left: 0, tiny: 0, keyframe: true })
+            .map(|(y, sh)| Stripe { y, h: sh, enc: StripeEnc::Sw(H264Encoder::with_threads(w, sh, 30, 1_000_000, 1).unwrap()), last: Vec::new(), refine_left: 0, tiny: 0, keyframe: true })
             .collect();
         let mut dec = StripedDecoder::new().unwrap();
         let first = enc.encode(&screen(w, h, 0)).unwrap().unwrap();
