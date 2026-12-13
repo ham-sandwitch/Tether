@@ -38,9 +38,18 @@ fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
     while decoded < n {
         match read_msg::<_, ToViewer>(&mut s)? {
             Some(ToViewer::Frame { data, .. }) => {
-                if let Some(img) = dec.decode(&data)? {
-                    size = (img.width, img.height);
-                    decoded += 1;
+                // Like the real viewer: a frame that can't be decoded (one it
+                // depends on was lost) means asking for a fresh keyframe.
+                match dec.decode(&data) {
+                    Ok(Some(img)) => {
+                        size = (img.width, img.height);
+                        decoded += 1;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("decode error: {e}; asking for a keyframe");
+                        write_msg(&mut s, &FromViewer::RequestKeyframe)?;
+                    }
                 }
             }
             Some(ToViewer::Start { .. }) => {}
