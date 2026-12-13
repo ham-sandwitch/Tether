@@ -92,9 +92,11 @@ cargo run --bin tetherd -- --config /tmp/tether-a
 | Let others view this screen | Screen Recording | nothing extra |
 | Let others control this computer, shared keyboard and mouse | Accessibility | nothing extra |
 | Sync this computer's notifications | Full Disk Access (see the limitations below) | Settings › Privacy › Notifications, and the MSIX build (see the limitations below) |
-| Network | "Local Network" prompt on first run | Windows Firewall prompt on first run: allow private networks |
+| Network | Local Network (prompted on first run) | Windows Firewall: the app offers an **Allow Tether** button, which adds a firewall rule after an administrator prompt |
 
 The Settings tab shows what's missing and opens the right System Settings page.
+
+Devices find each other with mDNS (`_tether._udp`) and, because routers and OS mDNS services sometimes get in the way, also with a UDP broadcast beacon on port 47801. If neither works, **Connect by address** pairs with a typed IP address. The app writes a log to `tether.log` in its config folder (**Settings → Show log file**).
 
 ## Known limitations
 

@@ -2,7 +2,7 @@
 //! points the agent launches.
 //!
 //! ```text
-//! tetherd [--config DIR] [--listen ADDR] [--no-discovery]
+//! tetherd [--config DIR] [--listen ADDR] [--no-discovery | --no-mdns]
 //! tetherd --viewer ADDR TOKEN                 # the remote-desktop window
 //! tetherd --headless-viewer ADDR TOKEN N      # test viewer: decode N frames, then quit
 //! ```
@@ -71,13 +71,21 @@ async fn run(args: Vec<String>) -> Result<()> {
                 cfg.listen = args.get(i + 1).context("--listen ADDR")?.parse()?;
                 i += 1;
             }
-            "--no-discovery" => cfg.discovery = false,
+            "--no-discovery" => cfg.discovery = None,
+            // Find peers with the broadcast beacon only.
+            "--no-mdns" => {
+                if let Some(d) = cfg.discovery.as_mut() {
+                    d.mdns = false;
+                }
+            }
             o => anyhow::bail!("unknown argument {o}"),
         }
         i += 1;
     }
     let agent = Agent::start(cfg).await?;
     println!("Tether {} listening on {}", agent.device_id(), agent.local_addr()?);
+    let lan: Vec<String> = agent.local_addresses().iter().map(|a| a.to_string()).collect();
+    println!("reachable at: {}", lan.join(", "));
     println!("commands: peers | open-pairing | pair <id|addr> <code> | connect <addr> | send <peer> <path> | view <peer> | stop <peer> | allow <peer> remote|system|kvm-left|kvm-right | lock <peer> | wake <peer> | quit");
 
     let mut events = agent.subscribe();

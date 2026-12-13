@@ -39,6 +39,15 @@
       </div>
       <div id="nearby" class="list"></div>
       <p id="no-nearby" class="empty small">Looking for other computers running Tether on this network…</p>
+      <div id="nearby-help" class="help small hidden">
+        <b>Can't see your other computer?</b>
+        <ul>
+          <li>Both computers need Tether open and to be on the same network (the same Wi-Fi or router).</li>
+          <li>On a Mac, allow Tether in System Settings → Privacy &amp; Security → Local Network. On Windows, allow Tether through the firewall (Settings tab).</li>
+          <li>Or pair directly: choose <b>Pair a new device</b> here, then on the other computer choose <b>Connect by address</b> and type <b id="my-addrs"></b> and the code.</li>
+        </ul>
+        <button class="small" id="help-manual">Connect by address…</button>
+      </div>
     </section>
 
     <section id="tab-transfers" class="panel hidden">
@@ -80,6 +89,7 @@
       <h2>Permissions</h2>
       <div id="perms" class="list"></div>
       <p class="muted small" id="addr"></p>
+      <div class="row"><button type="button" class="small ghost" id="btn-log">Show log file</button><span class="muted small">Send this file when reporting a problem.</span></div>
     </section>
   </main>
 
@@ -122,7 +132,7 @@
     <form method="dialog" id="manual-form">
       <h3>Connect by address</h3>
       <p class="small">If devices can't see each other (for example on a network that blocks discovery), enter the other computer's address as shown in its Settings tab.</p>
-      <input id="manual-addr" placeholder="192.168.1.20:47800" />
+      <input id="manual-addr" placeholder="192.168.1.20" />
       <input id="manual-code" placeholder="Pairing code (only if not paired yet)" inputmode="numeric" maxlength="7" />
       <p class="error small" id="manual-error"></p>
       <div class="row end">

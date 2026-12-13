@@ -8,7 +8,7 @@ pub mod store;
 pub mod tls;
 pub mod transport;
 
-pub use discovery::{Discovery, DiscoveryEvent, DiscoveredPeer};
+pub use discovery::{local_ipv4s, Discovery, DiscoveryConfig, DiscoveryEvent, DiscoveredPeer, BEACON_PORT};
 pub use identity::Identity;
 pub use store::{PairedPeer, PeerStore, Permissions, RemotePolicy};
 pub use transport::{Connector, LanConnector, Node};

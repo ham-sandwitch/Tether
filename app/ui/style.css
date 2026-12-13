@@ -97,6 +97,9 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .ok { color: var(--good); }
 .bad { color: var(--bad); }
 .empty { color: var(--muted); padding: 8px 2px; }
+.help { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; margin-top: 8px; }
+.help ul { margin: 6px 0 10px; padding-left: 18px; }
+.help li { margin: 3px 0; }
 
 #banners { display: flex; flex-direction: column; }
 .banner {

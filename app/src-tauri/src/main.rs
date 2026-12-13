@@ -23,7 +23,7 @@ fn err(e: impl std::fmt::Display) -> String {
 #[derive(Serialize)]
 struct AppState {
     device_id: String,
-    address: String,
+    addresses: Vec<String>,
     settings: Settings,
     peers: Vec<PeerView>,
     os: tether_proto::Os,
@@ -33,7 +33,7 @@ struct AppState {
 fn get_state(agent: State<'_, Agent>) -> CmdResult<AppState> {
     Ok(AppState {
         device_id: agent.device_id(),
-        address: agent.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+        addresses: agent.local_addresses().iter().map(|a| a.to_string()).collect(),
         settings: agent.settings(),
         peers: agent.peers(),
         os: tether_proto::Os::current(),
@@ -57,7 +57,7 @@ async fn pair(agent: State<'_, Agent>, target: String, code: String) -> CmdResul
 
 #[tauri::command]
 async fn connect(agent: State<'_, Agent>, addr: String) -> CmdResult<()> {
-    let addr = addr.parse().map_err(|_| "enter an address like 192.168.1.20:47800".to_string())?;
+    let addr = tether_agent::parse_peer_addr(&addr).map_err(err)?;
     agent.connect(addr).await.map_err(err)
 }
 
@@ -172,6 +172,7 @@ fn open_privacy_settings(pane: String) -> CmdResult<()> {
             "screen" => "Privacy_ScreenCapture",
             "accessibility" => "Privacy_Accessibility",
             "files" => "Privacy_AllFiles",
+            "localnetwork" => "Privacy_LocalNetwork",
             _ => return Err("unknown pane".into()),
         };
         std::process::Command::new("open")
@@ -191,6 +192,118 @@ fn open_privacy_settings(pane: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// Whether Windows Firewall lets other computers reach Tether: `None` when
+/// not on Windows.
+#[tauri::command]
+async fn firewall_status() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        return tauri::async_runtime::spawn_blocking(firewall::allowed).await.ok();
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Add the firewall rule (Windows asks for administrator approval).
+#[tauri::command]
+async fn allow_firewall() -> CmdResult<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        return tauri::async_runtime::spawn_blocking(firewall::allow).await.map_err(err)?.map_err(err);
+    }
+    #[allow(unreachable_code)]
+    Ok(true)
+}
+
+#[cfg(target_os = "windows")]
+mod firewall {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const RULE: &str = "Tether (LAN)";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub fn allowed() -> bool {
+        Command::new("netsh")
+            .args(["advfirewall", "firewall", "show", "rule", &format!("name={RULE}")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Replace any rules Windows made for this program (a "Cancel" on its own
+    /// prompt leaves block rules, which win over allow rules) with one allow
+    /// rule, running netsh elevated. Returns whether the rule now exists.
+    pub fn allow() -> anyhow::Result<bool> {
+        let exe = std::env::current_exe()?.display().to_string().replace('\'', "''");
+        let script = format!(
+            "$exe = '{exe}'\n\
+             $cmd = \"advfirewall firewall delete rule name=all dir=in program=`\"$exe`\" & \
+             netsh advfirewall firewall add rule name=`\"{RULE}`\" dir=in action=allow program=`\"$exe`\" enable=yes profile=any\"\n\
+             Start-Process cmd.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList \"/c netsh $cmd\""
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encode_ps(&script)])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("administrator approval was declined");
+        }
+        Ok(allowed())
+    }
+
+    /// PowerShell's -EncodedCommand takes base64 of UTF-16LE.
+    fn encode_ps(s: &str) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+}
+
+#[tauri::command]
+fn log_path() -> Option<PathBuf> {
+    LOG_PATH.get().cloned()
+}
+
+static LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Log to stderr and to `tether.log` in the config folder (new each start),
+/// so problems on someone's machine can be diagnosed. Panics are logged too.
+fn init_logging(dir: &std::path::Path) {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
+    let file = std::fs::create_dir_all(dir).and_then(|_| std::fs::File::create(dir.join("tether.log")));
+    match file {
+        Ok(f) => {
+            let _ = LOG_PATH.set(dir.join("tether.log"));
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::io::stderr.and(std::sync::Mutex::new(f)))
+                .init();
+        }
+        Err(_) => tracing_subscriber::fmt().with_env_filter(filter).init(),
+    }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default_hook(info);
+    }));
+    tracing::info!("Tether {} on {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -208,9 +321,9 @@ fn main() {
         }
         return;
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
-        .init();
+    let exe = std::env::current_exe().expect("current exe");
+    let cfg = AgentConfig::desktop(Some((exe, vec!["--viewer".into()]))).expect("config folder");
+    init_logging(&cfg.config_dir);
     let start_hidden = args.iter().any(|a| a == "--minimized");
 
     tauri::Builder::default()
@@ -219,8 +332,6 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .setup(move |app| {
-            let exe = std::env::current_exe()?;
-            let cfg = AgentConfig::desktop(Some((exe, vec!["--viewer".into()])))?;
             let agent = tauri::async_runtime::block_on(Agent::start(cfg))?;
             app.manage(agent.clone());
 
@@ -311,6 +422,9 @@ fn main() {
             save_settings,
             permission_status,
             open_privacy_settings,
+            firewall_status,
+            allow_firewall,
+            log_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tether");

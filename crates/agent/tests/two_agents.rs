@@ -66,7 +66,7 @@ async fn agent(dir: &std::path::Path, f: &Fakes) -> Agent {
     let cfg = AgentConfig {
         config_dir: dir.to_path_buf(),
         listen: "127.0.0.1:0".parse().unwrap(),
-        discovery: false,
+        discovery: None,
         viewer_command: Some((viewer, vec!["--headless-viewer".into()])),
         backends: backends(f),
     };
@@ -223,7 +223,7 @@ async fn reconnects_after_restart() {
     let cfg = AgentConfig {
         config_dir: da.path().to_path_buf(),
         listen: "127.0.0.1:0".parse().unwrap(),
-        discovery: false,
+        discovery: None,
         viewer_command: None,
         backends: backends(&fakes),
     };
@@ -231,4 +231,38 @@ async fn reconnects_after_restart() {
     assert_eq!(a2.device_id(), a.device_id());
     a2.connect(b.local_addr().unwrap()).await.unwrap();
     wait_for("reconnect", || online(&a2, &idb)).await;
+}
+
+/// A UI calls the synchronous methods from its own main thread, outside any
+/// Tokio runtime. None of them may panic there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_methods_work_outside_the_runtime() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let b = agent(db.path(), &fakes).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let idb = b.device_id();
+    wait_for("connection", || online(&a, &idb)).await;
+    let file = da.path().join("x.txt");
+    std::fs::write(&file, b"x").unwrap();
+
+    let (a2, idb2) = (a.clone(), idb.clone());
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let code = a2.open_pairing();
+        assert_eq!(code.len(), 6);
+        a2.close_pairing();
+        a2.set_settings(a2.settings()).unwrap();
+        let perms = a2.peers().into_iter().find(|p| p.id == idb2).unwrap().permissions.unwrap();
+        a2.set_permissions(&idb2, perms).unwrap();
+        a2.send_files(&idb2, vec![file]).unwrap();
+        a2.stop_remote(&idb2);
+        a2.stop_hosting(&idb2);
+        a2.answer_remote_request(1, false);
+        a2.unpair(&idb2).unwrap();
+    })
+    .join()
+    .expect("a synchronous method panicked outside the runtime");
 }

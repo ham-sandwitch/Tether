@@ -63,7 +63,10 @@ async function refresh() {
   state.settings = s.settings;
   state.os = s.os;
   $("#me").textContent = `${s.settings.device_name} · ${OS_NAMES[s.os] || ""}`;
-  $("#addr").textContent = `This computer's address: ${s.address} · ID ${s.device_id}`;
+  state.addresses = s.addresses;
+  const addrs = s.addresses.length ? s.addresses.join(", ") : "not connected to a network";
+  $("#addr").textContent = `This computer's address: ${addrs} · ID ${s.device_id}`;
+  $("#my-addrs").textContent = s.addresses.length ? s.addresses.map((a) => a.replace(/:47800$/, "")).join(" or ") : "(no network)";
   renderPeers();
   fillSettings();
 }
@@ -174,6 +177,7 @@ function renderPeers() {
       h("div", { class: "grow" }, h("div", { class: "name" }, p.name), h("div", { class: "small muted" }, OS_NAMES[p.os] || "")),
       h("button", { onclick: () => askCode(p) }, "Pair"))));
   $("#no-nearby").classList.toggle("hidden", nearby.length > 0);
+  $("#nearby-help").classList.toggle("hidden", nearby.length > 0 || !state.searchedLong);
 }
 
 async function confirmAction(p, action) {
@@ -334,6 +338,13 @@ function renderBanners() {
         h("button", { class: "small primary", onclick: () => openRelease(u.url) }, "Download"),
         h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))));
   }
+  if (state.firewallOk === false && !state.firewallDismissed) {
+    box.append(h("div", { class: "banner info" },
+      h("span", {}, "Windows Firewall may block your other devices from finding this PC."),
+      h("div", { class: "row" },
+        h("button", { class: "small primary", onclick: allowFirewall }, "Allow Tether"),
+        h("button", { class: "small ghost", onclick: () => { state.firewallDismissed = true; renderBanners(); } }, "Not now"))));
+  }
   if (state.notifyWarning) {
     const { status, detail } = state.notifyWarning;
     box.append(h("div", { class: "banner info" },
@@ -404,14 +415,13 @@ async function renderPermissions() {
       row("Screen recording", s.screen_recording, "screen", "Lets other devices see this screen."),
       row("Accessibility", s.accessibility, "accessibility", "Lets other devices control this computer, and the shared keyboard & mouse."));
   }
-  if (state.update) {
-    const u = state.update;
-    box.append(h("div", { class: "banner info" },
-      h("span", {}, `Tether ${u.version} is available (you have ${u.current}).`),
-      h("div", { class: "row" },
-        h("button", { class: "small primary", onclick: () => openRelease(u.url) }, "Download"),
-        h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))));
+  if (mac) {
+    rows.push(h("div", { class: "item" },
+      h("div", { class: "grow" }, h("div", {}, "Local Network"),
+        h("div", { class: "small muted" }, "Lets Tether find and connect to your other devices. Make sure Tether is switched on in this list.")),
+      h("button", { class: "small", onclick: () => call("open_privacy_settings", { pane: "localnetwork" }) }, "Open settings")));
   }
+  if (state.firewallOk === false) rows.push(firewallRow());
   if (state.notifyWarning) {
     rows.push(row(mac ? "Full Disk Access (notifications)" : "Notification access", false, mac ? "files" : "notifications",
       state.notifyWarning.detail || ""));
@@ -419,6 +429,41 @@ async function renderPermissions() {
   if (!rows.length) rows.push(h("p", { class: "muted small" }, "Nothing else is needed on this computer."));
   $("#perms").replaceChildren(...rows);
 }
+
+// ---------------------------------------------------------------- firewall (Windows)
+function firewallRow() {
+  return h("div", { class: "item" },
+    h("div", { class: "grow" }, h("div", {}, "Windows Firewall"),
+      h("div", { class: "small muted" }, "Windows Firewall may stop your other devices from finding and connecting to this PC.")),
+    h("button", { class: "small primary", onclick: allowFirewall }, "Allow Tether"));
+}
+
+async function allowFirewall() {
+  try {
+    const ok = await invoke("allow_firewall");
+    state.firewallOk = ok;
+    toast(ok ? "Tether is allowed through Windows Firewall" : "The firewall rule could not be added", 5000);
+  } catch (e) {
+    toast(String(e), 6000);
+  }
+  renderBanners();
+  renderPermissions();
+}
+
+async function checkFirewall() {
+  state.firewallOk = await invoke("firewall_status").catch(() => null);
+  renderBanners();
+}
+
+// ---------------------------------------------------------------- nearby help
+// Discovery usually answers within a few seconds; after a while, explain.
+setTimeout(() => { state.searchedLong = true; renderPeers(); }, 10000);
+$("#help-manual").addEventListener("click", () => $("#btn-manual").click());
+$("#btn-log").addEventListener("click", async () => {
+  const p = await invoke("log_path");
+  if (p && T.opener) T.opener.revealItemInDir(p);
+  else toast("No log file");
+});
 
 // ---------------------------------------------------------------- events
 T.event.listen("ui", (e) => { if (e.payload === "open-pairing") openPairing(); });
@@ -552,3 +597,4 @@ setInterval(maybeCheckForUpdate, 60 * 60 * 1000);
 
 refresh();
 renderTransfers();
+checkFirewall();

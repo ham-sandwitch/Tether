@@ -33,7 +33,7 @@ pub struct AgentConfig {
     /// Address to listen on; port 0 means [`DEFAULT_PORT`] or any free port.
     pub listen: SocketAddr,
     /// Advertise and browse with mDNS.
-    pub discovery: bool,
+    pub discovery: Option<tether_net::DiscoveryConfig>,
     /// Program and leading arguments that start the viewer window; the agent
     /// appends the loopback address and a one-time token.
     pub viewer_command: Option<(PathBuf, Vec<String>)>,
@@ -47,7 +47,7 @@ impl AgentConfig {
         Ok(Self {
             config_dir: dirs.config_dir().to_path_buf(),
             listen: "0.0.0.0:0".parse().unwrap(),
-            discovery: true,
+            discovery: Some(tether_net::DiscoveryConfig::default()),
             viewer_command,
             backends: Backends::system(),
         })
@@ -114,6 +114,9 @@ pub(crate) struct Inner {
     pub features: backends::FeatureHandles,
     pub kvm: kvm::KvmState,
     pub shut_down: std::sync::atomic::AtomicBool,
+    /// The runtime the agent was started on. Synchronous methods enter it so
+    /// they can be called from any thread (e.g. a UI main thread).
+    pub rt: tokio::runtime::Handle,
 }
 
 impl Inner {
@@ -192,6 +195,7 @@ impl Agent {
             info: Mutex::new(info),
             kvm: kvm::KvmState::default(),
             shut_down: std::sync::atomic::AtomicBool::new(false),
+            rt: tokio::runtime::Handle::current(),
         });
         tracing::info!(id = %inner.my_id(), port, "agent started");
 
@@ -200,15 +204,15 @@ impl Agent {
         backends::start_features(&inner);
         kvm::start(&inner);
 
-        let discovery = if cfg.discovery {
+        let discovery = if let Some(dcfg) = cfg.discovery {
             let name = inner.settings.lock().unwrap().device_name.clone();
-            match tether_net::Discovery::start(&inner.my_id(), &name, port) {
+            match tether_net::Discovery::start_with(&inner.my_id(), &name, port, dcfg) {
                 Ok((d, rx)) => {
                     tokio::spawn(discovery_loop(inner.clone(), rx));
                     Some(Arc::new(d))
                 }
                 Err(e) => {
-                    tracing::warn!("mDNS discovery unavailable: {e}");
+                    tracing::warn!("discovery unavailable: {e:#}");
                     None
                 }
             }
@@ -238,6 +242,12 @@ impl Agent {
         self.inner.my_id()
     }
 
+    /// Addresses other computers on the local network can reach this one at.
+    pub fn local_addresses(&self) -> Vec<SocketAddr> {
+        let port = self.inner.node.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
+        tether_net::local_ipv4s().into_iter().map(|ip| SocketAddr::new(ip.into(), port)).collect()
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr> {
         self.inner.node.local_addr()
     }
@@ -247,6 +257,7 @@ impl Agent {
     }
 
     pub fn set_settings(&self, s: Settings) -> Result<()> {
+        let _rt = self.inner.rt.enter();
         s.save(&self.inner.settings_path)?;
         self.inner.info.lock().unwrap().name = s.device_name.clone();
         *self.inner.settings.lock().unwrap() = s;
@@ -302,6 +313,7 @@ impl Agent {
 
     /// Show a pairing code for 2 minutes; the other device types it in.
     pub fn open_pairing(&self) -> String {
+        let _rt = self.inner.rt.enter();
         let code = tether_net::pairing::generate_code();
         let secs = 120;
         *self.inner.pairing.lock().unwrap() =
@@ -322,6 +334,7 @@ impl Agent {
     }
 
     pub fn close_pairing(&self) {
+        let _rt = self.inner.rt.enter();
         if self.inner.pairing.lock().unwrap().take().is_some() {
             self.inner.emit(AgentEvent::PairingClosed);
         }
@@ -331,7 +344,7 @@ impl Agent {
     pub async fn pair(&self, target: &str, code: &str) -> Result<PairedPeer> {
         let addrs: Vec<SocketAddr> = match self.inner.discovered.lock().unwrap().get(target) {
             Some(d) => d.addrs.clone(),
-            None => vec![target.parse().map_err(|_| anyhow!("unknown device or address: {target}"))?],
+            None => vec![parse_peer_addr(target).map_err(|_| anyhow!("unknown device or address: {target}"))?],
         };
         let r = session::pair_with(&self.inner, addrs, code).await;
         match &r {
@@ -342,6 +355,7 @@ impl Agent {
     }
 
     pub fn unpair(&self, peer_id: &str) -> Result<()> {
+        let _rt = self.inner.rt.enter();
         self.inner.store.lock().unwrap().remove(peer_id)?;
         if let Some(s) = self.inner.sessions.lock().unwrap().remove(peer_id) {
             s.conn.close(1u32.into(), b"unpaired");
@@ -351,6 +365,7 @@ impl Agent {
     }
 
     pub fn set_permissions(&self, peer_id: &str, perms: Permissions) -> Result<()> {
+        let _rt = self.inner.rt.enter();
         if !self.inner.store.lock().unwrap().update(peer_id, |p| p.permissions = perms)? {
             bail!("not paired with {peer_id}");
         }
@@ -366,6 +381,7 @@ impl Agent {
     }
 
     pub fn send_files(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<Vec<u64>> {
+        let _rt = self.inner.rt.enter();
         let s = self.inner.session(peer_id).context("device is offline")?;
         Ok(paths.into_iter().map(|p| session::spawn_send_file(&self.inner, &s, p)).collect())
     }
@@ -393,15 +409,18 @@ impl Agent {
     }
 
     pub fn stop_remote(&self, peer_id: &str) {
+        let _rt = self.inner.rt.enter();
         remote::stop_viewing(&self.inner, peer_id);
     }
 
     /// Stop a peer from viewing this machine.
     pub fn stop_hosting(&self, peer_id: &str) {
+        let _rt = self.inner.rt.enter();
         remote::stop_hosting(&self.inner, peer_id, "ended by the host");
     }
 
     pub fn answer_remote_request(&self, request_id: u64, accept: bool) {
+        let _rt = self.inner.rt.enter();
         if let Some(tx) = self.inner.remote_requests.lock().unwrap().remove(&request_id) {
             let _ = tx.send(accept);
         }
@@ -410,6 +429,17 @@ impl Agent {
     pub fn download_dir(&self) -> PathBuf {
         self.inner.settings.lock().unwrap().download_dir.clone()
     }
+}
+
+/// Parse an address typed by a person: `192.168.1.20:47800`, or just the IP
+/// for the default port.
+pub fn parse_peer_addr(s: &str) -> Result<SocketAddr> {
+    let s = s.trim();
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    let ip: std::net::IpAddr = s.trim_start_matches('[').trim_end_matches(']').parse().map_err(|_| anyhow!("enter an address like 192.168.1.20"))?;
+    Ok(SocketAddr::new(ip, DEFAULT_PORT))
 }
 
 async fn discovery_loop(inner: Arc<Inner>, mut rx: tokio::sync::mpsc::Receiver<DiscoveryEvent>) {
@@ -435,5 +465,18 @@ async fn discovery_loop(inner: Arc<Inner>, mut rx: tokio::sync::mpsc::Receiver<D
                 inner.emit(AgentEvent::PeersChanged);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_typed_addresses() {
+        assert_eq!(parse_peer_addr("192.168.1.20").unwrap(), "192.168.1.20:47800".parse().unwrap());
+        assert_eq!(parse_peer_addr(" 10.0.0.5:5000 ").unwrap(), "10.0.0.5:5000".parse().unwrap());
+        assert_eq!(parse_peer_addr("fe80::1").unwrap().port(), DEFAULT_PORT);
+        assert!(parse_peer_addr("my-mac").is_err());
     }
 }
