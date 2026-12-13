@@ -682,6 +682,8 @@ function fillSettings() {
   f.kvm_block_corners.checked = s.kvm_block_corners ?? false;
   f.kvm_fullscreen_guard.checked = s.kvm_fullscreen_guard ?? true;
   f.keep_awake.checked = s.keep_awake ?? true;
+  f.lid_closed_mode.checked = s.lid_closed_mode ?? false;
+  f.lid_closed_mode.closest("label").classList.toggle("hidden", state.os !== "MacOs");
   f.share_audio.checked = s.share_audio ?? true;
   f.play_remote_audio.checked = s.play_remote_audio ?? true;
   f.on_kvm_enter.value = s.on_kvm_enter ?? "";
@@ -707,6 +709,18 @@ $("#settings").addEventListener("submit", async (e) => {
     remote_fps: Number(f.remote_fps.value),
     muted_apps: f.muted_apps.value.split("\n").map((s) => s.trim()).filter(Boolean),
   };
+  // Lid closed: the first time, macOS asks for the password to install
+  // the one rule that lets Tether switch lid-close sleep off.
+  settings.lid_closed_mode = f.lid_closed_mode.checked;
+  if (settings.lid_closed_mode && !state.settings.lid_closed_mode && !(await invoke("lid_switch_installed"))) {
+    try {
+      await invoke("install_lid_switch");
+    } catch (err) {
+      settings.lid_closed_mode = false;
+      f.lid_closed_mode.checked = false;
+      if (String(err) !== "cancelled") toast("Couldn't set up lid-closed use: " + err, 8000);
+    }
+  }
   await call("save_settings", { settings });
   $("#saved").textContent = "Saved. Other devices see the new name after reconnecting.";
   refresh();

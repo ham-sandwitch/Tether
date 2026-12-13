@@ -469,6 +469,10 @@ fn host_loop(
     (max_w, max_h): (u32, u32),
     max_kbps: u32,
 ) -> Result<()> {
+    // Lid closed (with the setting on): show a virtual screen the size the
+    // viewer wants, since macOS has turned the built-in one off.
+    let mut lid = crate::lid::LidScreen::new(inner);
+    let display = lid.at_start(inner, requested_size(max_w, max_h)).or(display);
     let (mut source, frame) = open_screen(inner, display, fps)?;
     // The screen stays on while someone is looking at it.
     let _awake = inner.settings.lock().unwrap().keep_awake.then(|| tether_system::keep_awake("Tether: screen is being shared")).flatten();
@@ -522,6 +526,8 @@ fn host_loop(
     // Tell the viewer when its input can't work here (and when it can again).
     let mut input_ok: Option<bool> = None;
     let mut input_checked = Instant::now() - Duration::from_secs(60);
+    // When capture of the current screen started failing.
+    let mut lost: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
         if input_checked.elapsed() >= Duration::from_secs(5) {
             input_checked = Instant::now();
@@ -537,8 +543,19 @@ fn host_loop(
                 input_ok = Some(ok);
             }
         }
-        let wanted = switch.lock().unwrap().take();
-        if let Some(id) = wanted.filter(|id| *id != current) {
+        let mut wanted = switch.lock().unwrap().take();
+        // A changed virtual screen is opened again even when it's the
+        // current one, to pick up its new size.
+        let mut reopen = false;
+        match lid.poll(inner, limit) {
+            Some(crate::lid::Change::Show(id)) => {
+                wanted = Some(id);
+                reopen = true;
+            }
+            Some(crate::lid::Change::Home) => wanted = lid.home(inner).or(wanted),
+            None => {}
+        }
+        if let Some(id) = wanted.filter(|id| *id != current || reopen) {
             match open_screen(inner, Some(id), fps) {
                 Ok((src, f)) => {
                     tracing::info!("now sharing display {id}");
@@ -551,6 +568,9 @@ fn host_loop(
                     enc = StripedEncoder::new(w, h, fps, bitrate.load(Ordering::SeqCst))?;
                     (img, raw) = scaled_frame(&mut scaler, f, w, h);
                     fresh = true;
+                    if lid.virtual_id().is_some_and(|v| v != id) {
+                        lid.home_shown();
+                    }
                 }
                 Err(e) => tracing::warn!("could not switch to display {id}: {e:#}"),
             }
@@ -561,6 +581,7 @@ fn host_loop(
         }
         if let Some((mw, mh)) = resize.lock().unwrap().take() {
             limit = (mw, mh);
+            lid.viewer_resized(limit);
             let src = raw.take().unwrap_or_else(|| img.clone());
             let (nw, nh) = fit_size(src.width, src.height, mw, mh);
             if (nw, nh) != (w, h) {
@@ -600,13 +621,25 @@ fn host_loop(
             }
         }
         let wait = if enc.refining() { 1000 / fps.max(1) } else { 100 };
-        match source.next_frame(Duration::from_millis(wait as u64))? {
-            Some(f) => {
+        match source.next_frame(Duration::from_millis(wait as u64)) {
+            Ok(Some(f)) => {
                 (img, raw) = scaled_frame(&mut scaler, f, w, h);
                 fresh = true;
             }
-            None => fresh = false,
+            Ok(None) => fresh = false,
+            // The built-in screen goes away when the lid closes: the lid
+            // check moves to the virtual screen within a couple of seconds.
+            Err(e) if lid.enabled() => {
+                if lost.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(10) {
+                    return Err(e);
+                }
+                fresh = false;
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e),
         }
+        lost = None;
     }
     Ok(())
 }
@@ -760,6 +793,16 @@ fn open_screen(inner: &Inner, display: Option<u32>, fps: u32) -> Result<(Box<dyn
         }
     }
     bail!("the screen produced no frames (is screen recording allowed?)")
+}
+
+/// The size the viewer asked for, or 0×0 when it set no limit (actual
+/// size), which [`on_request`] has turned into the largest allowed.
+fn requested_size(max_w: u32, max_h: u32) -> (u32, u32) {
+    if max_w >= MAX_SIZE.0 && max_h >= 4320 {
+        (0, 0)
+    } else {
+        (max_w, max_h)
+    }
 }
 
 /// Tell the viewer our screens and which one it's seeing.

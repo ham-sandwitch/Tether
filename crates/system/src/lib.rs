@@ -1,10 +1,15 @@
 //! Wake-on-LAN and power actions (lock, sleep, restart, shut down), keeping
-//! the display awake, and running the user's hook commands.
+//! the display awake, running the user's hook commands, and using a Mac
+//! with its lid closed.
 
 mod awake;
+mod lid;
+mod vdisplay;
 mod privacy;
 pub use privacy::{cover_screens, PrivacyCover};
 pub use awake::{keep_awake, open_url, run_hook_command, AwakeGuard};
+pub use lid::{install_sleep_switch, lid_closed, set_sleep_disabled, sleep_disabled, sleep_switch_installed};
+pub use vdisplay::{clamp_size as clamp_virtual_size, VirtualDisplay};
 
 use anyhow::{bail, Result};
 use tether_proto::SystemAction;

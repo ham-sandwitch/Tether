@@ -30,6 +30,10 @@ pub struct Settings {
     /// Keep this computer's screen on while another computer views or
     /// controls it.
     pub keep_awake: bool,
+    /// Mac laptops: keep running with the lid closed while another computer
+    /// is connected, showing it a virtual screen the size of its window.
+    /// Needs a one-time admin password (see `tether_system::install_sleep_switch`).
+    pub lid_closed_mode: bool,
     /// Send this computer's sound along with its screen.
     pub share_audio: bool,
     /// Play the other computer's sound while viewing it.
@@ -72,6 +76,7 @@ impl Default for Settings {
             kvm_block_corners: false,
             kvm_fullscreen_guard: true,
             keep_awake: true,
+            lid_closed_mode: false,
             share_audio: true,
             play_remote_audio: true,
             on_kvm_enter: String::new(),

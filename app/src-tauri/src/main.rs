@@ -133,6 +133,18 @@ fn save_settings(agent: State<'_, Agent>, settings: Settings) -> CmdResult<()> {
     agent.set_settings(settings).map_err(err)
 }
 
+/// Whether Tether can switch lid-close sleep off without asking (Mac).
+#[tauri::command]
+async fn lid_switch_installed() -> bool {
+    tauri::async_runtime::spawn_blocking(tether_system::sleep_switch_installed).await.unwrap_or(false)
+}
+
+/// Ask for the admin password once and install the sleep switch rule.
+#[tauri::command]
+async fn install_lid_switch() -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(tether_system::install_sleep_switch).await.map_err(err)?.map_err(err)
+}
+
 /// Which OS permissions the features need, and whether they're granted.
 #[derive(Serialize)]
 struct PermissionStatus {
@@ -615,6 +627,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            lid_switch_installed,
+            install_lid_switch,
             open_pairing,
             close_pairing,
             pair,
