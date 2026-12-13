@@ -103,6 +103,16 @@ pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) ->
             Err(e) => tracing::info!("quick speed test failed, letting the host choose: {e:#}"),
         }
         if !s.is_viewing() {
+            // The connection may have been replaced while measuring (both
+            // computers connected at once, or the network blipped). Ask
+            // again over the new one rather than give up.
+            if s.conn.close_reason().is_some() {
+                if let Some(now) = inner.session(peer_id).filter(|n| !Arc::ptr_eq(n, &s)) {
+                    if now.conn.close_reason().is_none() {
+                        return Box::pin(request(inner, peer_id, display)).await;
+                    }
+                }
+            }
             return Ok(()); // cancelled meanwhile
         }
     }
