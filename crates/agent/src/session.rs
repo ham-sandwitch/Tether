@@ -316,6 +316,7 @@ async fn watch_close(inner: Arc<Inner>, s: Arc<PeerSession>) {
     tracing::info!(peer = %s.name(), "disconnected: {reason}");
     remote::stop_viewing_local(&inner, &s, Some("connection lost".into()));
     remote::stop_hosting_session(&inner, &s, "connection lost");
+    remote::withdraw_requests(&inner, &s.peer_id);
     crate::kvm::peer_gone(&inner, &s.peer_id);
     {
         let mut sessions = inner.sessions.lock().unwrap();
@@ -502,7 +503,7 @@ async fn receive_file(inner: &Arc<Inner>, s: &Arc<PeerSession>, mut send: quinn:
 }
 
 pub fn spawn_send_file(inner: &Arc<Inner>, s: &Arc<PeerSession>, path: PathBuf) -> u64 {
-    let transfer_id: u64 = rand::random();
+    let transfer_id = crate::js_id();
     let inner = inner.clone();
     let s = s.clone();
     tokio::spawn(async move {

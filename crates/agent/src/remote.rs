@@ -62,7 +62,11 @@ pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) ->
         .map(|(d, _)| (d.width, d.height))
         .max_by_key(|(w, h)| w * h)
         .unwrap_or((1920, 1080));
-    s.send(Control::RemoteRequest { display, max_width, max_height })?;
+    inner.emit(AgentEvent::PeersChanged);
+    if let Err(e) = s.send(Control::RemoteRequest { display, max_width, max_height }) {
+        stop_viewing_local(inner, &s, None);
+        return Err(e);
+    }
     // Give up if the host never answers (e.g. nobody is at the other machine).
     let (inner2, s2) = (inner.clone(), s.clone());
     tokio::spawn(async move {
@@ -258,13 +262,19 @@ pub fn on_request(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, 
             RemotePolicy::Deny => false,
             RemotePolicy::AlwaysAllow => true,
             RemotePolicy::Ask => {
-                let id: u64 = rand::random();
+                let id = crate::js_id();
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                inner.remote_requests.lock().unwrap().insert(id, tx);
+                inner.remote_requests.lock().unwrap().insert(id, (s.peer_id.clone(), tx));
                 inner.emit(AgentEvent::RemoteRequest { request_id: id, peer_id: s.peer_id.clone(), name: s.name() });
                 let r = tokio::time::timeout(Duration::from_secs(60), rx).await;
                 inner.remote_requests.lock().unwrap().remove(&id);
-                matches!(r, Ok(Ok(true)))
+                inner.emit(AgentEvent::RemoteRequestClosed { request_id: id });
+                match r {
+                    Ok(Ok(yes)) => yes,
+                    // Withdrawn by the viewer (or it went away): nothing to answer.
+                    Ok(Err(_)) => return,
+                    Err(_) => false,
+                }
             }
         };
         if !accepted {
@@ -397,6 +407,11 @@ pub fn on_stats(s: &PeerSession, lost: u32) {
 /// The peer ended a session. Ignore ends for sessions that are already over
 /// (e.g. the host echoing our own end while we wait on a new request).
 pub fn on_remote_end(inner: &Arc<Inner>, s: &Arc<PeerSession>, session: u32) {
+    if session == 0 {
+        // The viewer gave up before we answered.
+        withdraw_requests(inner, &s.peer_id);
+        return;
+    }
     let viewing = s.view.lock().unwrap().as_ref().is_some_and(|h| h.session_id == Some(session));
     if viewing {
         stop_viewing_local(inner, s, Some("ended by the other device".into()));
@@ -405,6 +420,12 @@ pub fn on_remote_end(inner: &Arc<Inner>, s: &Arc<PeerSession>, session: u32) {
     if hosting {
         stop_hosting_session(inner, s, "ended by the viewer");
     }
+}
+
+/// Drop a peer's unanswered requests; their prompts close.
+pub fn withdraw_requests(inner: &Arc<Inner>, peer_id: &str) {
+    // Dropping the senders wakes on_request, which emits RemoteRequestClosed.
+    inner.remote_requests.lock().unwrap().retain(|_, (p, _)| p != peer_id);
 }
 
 pub fn stop_hosting_session(_inner: &Arc<Inner>, s: &PeerSession, why: &str) {

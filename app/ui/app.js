@@ -111,15 +111,16 @@ function peerCard(p) {
   const status = state.pending.get(p.id) || "";
   const actions = h("div", { class: "actions" });
   if (p.viewing) {
-    actions.append(h("button", { onclick: () => call("stop_remote", { peerId: p.id }) }, "Stop viewing"));
+    const waiting = state.pending.has(p.id);
+    actions.append(h("button", { onclick: () => call("stop_remote", { peerId: p.id }) }, waiting ? "Cancel" : "Stop viewing"));
   } else {
     actions.append(h("button", {
       class: "primary", disabled: !online,
       onclick: async () => {
         state.pending.set(p.id, "Waiting for the other computer to accept…");
         renderPeers();
-        try { await call("start_remote", { peerId: p.id, display: null }); }
-        catch { state.pending.delete(p.id); renderPeers(); }
+        try { await invoke("start_remote", { peerId: p.id, display: null }); }
+        catch (e) { state.pending.delete(p.id); renderPeers(); toast(String(e), 6000); }
       },
     }, "View screen"));
   }
@@ -494,6 +495,12 @@ T.event.listen("agent", ({ payload: ev }) => {
       else state.hosting.delete(ev.peer_id);
       renderBanners();
       break;
+    case "remote_request_closed": {
+      const i = remoteQueue.findIndex((r) => r.request_id === ev.request_id);
+      if (i === 0 && $("#dlg-remote").open) { remoteQueue.shift(); $("#dlg-remote").close(); nextRemote(); }
+      else if (i >= 0) remoteQueue.splice(i, 1);
+      break;
+    }
     case "viewing":
       state.pending.delete(ev.peer_id);
       if (!ev.active && ev.reason && ev.reason !== "stopped" && ev.reason !== "viewer window closed") toast(ev.reason);

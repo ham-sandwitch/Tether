@@ -144,7 +144,8 @@ async fn pair_and_use_every_feature() {
     std::fs::write(&src, b"tether file transfer test").unwrap();
     a.send_files(&idb, vec![src]).unwrap();
     let done = next_event(&mut ev_b, |e| matches!(e, AgentEvent::FileFinished { incoming: true, .. })).await;
-    let AgentEvent::FileFinished { path: Some(path), error: None, .. } = done else { panic!("{done:?}") };
+    let AgentEvent::FileFinished { path: Some(path), error: None, transfer_id, .. } = done else { panic!("{done:?}") };
+    assert!(transfer_id < 1 << 53, "ids must survive JavaScript numbers");
     assert_eq!(std::fs::read(path).unwrap(), b"tether file transfer test");
 
     // --- System actions are refused until allowed.
@@ -165,7 +166,9 @@ async fn pair_and_use_every_feature() {
     a.start_remote(&idb, None).await.unwrap();
     let req = next_event(&mut ev_b, |e| matches!(e, AgentEvent::RemoteRequest { .. })).await;
     let AgentEvent::RemoteRequest { request_id, .. } = req else { unreachable!() };
+    assert!(request_id < 1 << 53, "ids must survive JavaScript numbers");
     b.answer_remote_request(request_id, true);
+    next_event(&mut ev_b, |e| matches!(e, AgentEvent::RemoteRequestClosed { request_id: r } if *r == request_id)).await;
     next_event(&mut ev_b, |e| matches!(e, AgentEvent::Hosting { active: true, .. })).await;
     // The headless viewer decodes frames, sends a key press and a click position, then closes.
     let ended = next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
@@ -265,4 +268,39 @@ async fn sync_methods_work_outside_the_runtime() {
     })
     .join()
     .expect("a synchronous method panicked outside the runtime");
+}
+
+/// The viewer gives up while the host is still being asked: the host's
+/// prompt closes, and a fresh request afterwards works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_request_closes_the_prompt() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let b = agent(db.path(), &fakes).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+
+    let mut ev_a = a.subscribe();
+    let mut ev_b = b.subscribe();
+    a.start_remote(&idb, None).await.unwrap();
+    assert!(a.peers().into_iter().find(|p| p.id == idb).unwrap().viewing, "pending request shows as viewing");
+    let req = next_event(&mut ev_b, |e| matches!(e, AgentEvent::RemoteRequest { .. })).await;
+    let AgentEvent::RemoteRequest { request_id, .. } = req else { unreachable!() };
+    a.stop_remote(&idb);
+    next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
+    next_event(&mut ev_b, |e| matches!(e, AgentEvent::RemoteRequestClosed { request_id: r } if *r == request_id)).await;
+    assert!(!a.peers().into_iter().find(|p| p.id == idb).unwrap().viewing);
+
+    // A new request is asked afresh and works.
+    a.start_remote(&idb, None).await.unwrap();
+    let req = next_event(&mut ev_b, |e| matches!(e, AgentEvent::RemoteRequest { .. })).await;
+    let AgentEvent::RemoteRequest { request_id: id2, .. } = req else { unreachable!() };
+    assert_ne!(id2, request_id);
+    b.answer_remote_request(id2, true);
+    next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: true, .. })).await;
+    a.stop_remote(&idb);
+    next_event(&mut ev_b, |e| matches!(e, AgentEvent::Hosting { active: false, .. })).await;
 }

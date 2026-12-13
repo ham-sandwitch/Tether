@@ -80,6 +80,9 @@ pub enum AgentEvent {
     /// A peer wants to view and control this machine; answer with
     /// [`Agent::answer_remote_request`].
     RemoteRequest { request_id: u64, peer_id: String, name: String },
+    /// A request from `RemoteRequest` was answered, timed out or withdrawn:
+    /// close its prompt.
+    RemoteRequestClosed { request_id: u64 },
     /// This machine is (or stopped) being viewed by a peer.
     Hosting { peer_id: String, name: String, active: bool },
     /// This machine is (or stopped) viewing a peer.
@@ -107,7 +110,8 @@ pub(crate) struct Inner {
     pub discovered: Mutex<HashMap<String, DiscoveredPeer>>,
     pub events: broadcast::Sender<AgentEvent>,
     pub pairing: Mutex<Option<PairingWindow>>,
-    pub remote_requests: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    /// Pending "may I view your screen?" prompts: id -> (asking peer, answer).
+    pub remote_requests: Mutex<HashMap<u64, (String, oneshot::Sender<bool>)>>,
     pub backends: Backends,
     pub viewer_command: Option<(PathBuf, Vec<String>)>,
     pub info: Mutex<DeviceInfo>,
@@ -421,7 +425,7 @@ impl Agent {
 
     pub fn answer_remote_request(&self, request_id: u64, accept: bool) {
         let _rt = self.inner.rt.enter();
-        if let Some(tx) = self.inner.remote_requests.lock().unwrap().remove(&request_id) {
+        if let Some((_, tx)) = self.inner.remote_requests.lock().unwrap().remove(&request_id) {
             let _ = tx.send(accept);
         }
     }
@@ -429,6 +433,12 @@ impl Agent {
     pub fn download_dir(&self) -> PathBuf {
         self.inner.settings.lock().unwrap().download_dir.clone()
     }
+}
+
+/// A random id that survives the trip through JavaScript, whose numbers are
+/// exact only up to 2^53.
+pub(crate) fn js_id() -> u64 {
+    rand::random::<u64>() >> 11
 }
 
 /// Parse an address typed by a person: `192.168.1.20:47800`, or just the IP
