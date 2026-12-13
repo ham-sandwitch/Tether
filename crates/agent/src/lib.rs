@@ -111,6 +111,9 @@ pub enum AgentEvent {
     Shared { name: String, what: String, text: String },
     /// The pointer was locked to this computer (Ctrl+Alt+L), or unlocked.
     KvmLocked { locked: bool },
+    /// macOS: sound being shared has been pure silence since it started,
+    /// which usually means System Audio Recording is off for Tether.
+    AudioSilent,
     /// Files are being dragged against the screen edge at (x, y), in pointer
     /// coordinates: show a spot to drop them on (hide it when `show` is false).
     DragEdge { show: bool, x: f64, y: f64, vertical: bool },

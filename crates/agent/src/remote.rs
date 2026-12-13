@@ -660,11 +660,13 @@ fn share_audio(inner: &Arc<Inner>, s: &Arc<PeerSession>) -> Option<AudioShare> {
     let share = AudioShare { capture: Arc::new(Mutex::new(None)), stopped: Arc::new(AtomicBool::new(false)) };
     let (cell, stopped) = (share.capture.clone(), share.stopped.clone());
     let (rt, conn) = (inner.rt.clone(), s.conn.clone());
+    let mut silence = SilenceWatch::new(inner.clone());
     std::thread::Builder::new()
         .name("tether-audio-share".into())
         .spawn(move || {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<tether_audio::Block>(32);
             let capture = match tether_audio::start_capture(move |b| {
+                silence.push(&b);
                 // Drop sound rather than build up delay if the network falls behind.
                 let _ = tx.try_send(b);
             }) {
@@ -691,6 +693,42 @@ fn share_audio(inner: &Arc<Inner>, s: &Arc<PeerSession>) -> Option<AudioShare> {
         })
         .ok()?;
     Some(share)
+}
+
+/// macOS hands an app without the System Audio Recording permission pure
+/// digital silence instead of an error. Real output is almost never exactly
+/// zero for long, so after [`SilenceWatch::LIMIT_SECS`] of nothing but zeros
+/// warn once per run (the UI offers the settings pane).
+struct SilenceWatch {
+    inner: Option<Arc<Inner>>,
+    seconds: f64,
+}
+
+static SILENCE_WARNED: AtomicBool = AtomicBool::new(false);
+
+impl SilenceWatch {
+    const LIMIT_SECS: f64 = 15.0;
+
+    fn new(inner: Arc<Inner>) -> Self {
+        let watch = cfg!(target_os = "macos") && !SILENCE_WARNED.load(Ordering::SeqCst);
+        Self { inner: watch.then_some(inner), seconds: 0.0 }
+    }
+
+    fn push(&mut self, b: &tether_audio::Block) {
+        let Some(inner) = &self.inner else { return };
+        if b.samples.iter().any(|&v| v != 0) {
+            self.inner = None;
+            return;
+        }
+        self.seconds += b.samples.len() as f64 / (b.rate.max(1) as f64 * b.channels.max(1) as f64);
+        if self.seconds >= Self::LIMIT_SECS {
+            if !SILENCE_WARNED.swap(true, Ordering::SeqCst) {
+                tracing::warn!("sound capture has been silent for {} s; System Audio Recording may be off", Self::LIMIT_SECS);
+                inner.emit(AgentEvent::AudioSilent);
+            }
+            self.inner = None;
+        }
+    }
 }
 
 /// Play sound the host sends while we view it.

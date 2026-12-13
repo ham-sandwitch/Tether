@@ -617,6 +617,13 @@ function renderBanners() {
         renderBanners();
       } }, state.macAccessFixing ? "Open again" : "Fix")));
   }
+  if (state.audioSilent) {
+    box.append(h("div", { class: "banner info" },
+      h("span", { class: "grow" }, "Your other device is getting only silence from this Mac. If sound is playing, switch Tether on under System Audio Recording in Privacy & Security."),
+      h("div", { class: "row" },
+        h("button", { class: "small primary", onclick: () => call("open_privacy_settings", { pane: "screen" }) }, "Open settings"),
+        h("button", { class: "small ghost", onclick: () => { state.audioSilent = false; renderBanners(); } }, "Dismiss"))));
+  }
   if (state.firewallOk === false && !state.firewallDismissed) {
     box.append(h("div", { class: "banner info" },
       h("span", {}, "Windows Firewall may block your other devices from finding this PC."),
@@ -882,6 +889,10 @@ T.event.listen("agent", ({ payload: ev }) => {
       break;
     case "shared":
       toast(ev.what === "link" ? `${ev.name} opened a link: ${ev.text}` : `${ev.name} sent text, now on the clipboard: ${ev.text}`, 5000);
+      break;
+    case "audio_silent":
+      state.audioSilent = true;
+      renderBanners();
       break;
     case "kvm_locked":
       toast(ev.locked ? "Pointer locked to this computer (Ctrl+Alt+L to unlock)" : "Pointer unlocked");
