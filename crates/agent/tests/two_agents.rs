@@ -174,10 +174,12 @@ async fn pair_and_use_every_feature() {
     let ended = next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
     assert!(matches!(&ended, AgentEvent::Viewing { reason: Some(r), .. } if r.contains("closed")), "{ended:?}");
     next_event(&mut ev_b, |e| matches!(e, AgentEvent::Hosting { active: false, .. })).await;
+    // Input is injected on its own thread, so the final release can land
+    // just after the session reports that it ended.
+    wait_for("keys released", || fb.injected.lock().unwrap().contains(&InputEvent::ReleaseAll)).await;
     let injected = fb.injected.lock().unwrap().clone();
     assert!(injected.contains(&InputEvent::Key { key: Key::KeyA, down: true }), "{injected:?}");
     assert!(injected.contains(&InputEvent::MouseMove { x: 0.5, y: 0.5 }));
-    assert!(injected.contains(&InputEvent::ReleaseAll));
 
     // --- Denied when the host's policy says so.
     perms.remote_control = RemotePolicy::Deny;
