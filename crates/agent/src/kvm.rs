@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use tether_capture::DisplayGeometry;
 use tether_kvm::{Action, Controller, HookEvent, Rect, Receiver};
-use tether_proto::{Control, Edge, InputEvent};
+use tether_proto::{Control, Edge, InputEvent, ShortcutMapper};
 
 enum Cmd {
     Hook(HookEvent),
@@ -98,17 +98,21 @@ pub fn on_peer_leave(inner: &Inner, peer_id: &str, pos: f32) {
 
 fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
     let mut hook: Option<tether_kvm::InputHook> = None;
-    let mut ctl: Option<(String, Controller)> = None;
+    // The peer being controlled, the edge logic, and its shortcut translation.
+    let mut ctl: Option<(String, Controller, ShortcutMapper)> = None;
     for cmd in rx {
         let Some(inner) = weak.upgrade() else { return };
         match cmd {
             Cmd::Reconfigure => {
                 let want = configured(&inner).filter(|(p, _)| inner.session(p).is_some());
-                let busy = ctl.as_ref().map(|(_, c)| c.is_remote()).unwrap_or(false);
+                let busy = ctl.as_ref().map(|(_, c, _)| c.is_remote()).unwrap_or(false);
                 if busy {
                     continue;
                 }
-                ctl = want.map(|(p, e)| (p, Controller::new(e, desktop(&inner))));
+                ctl = want.map(|(p, e)| {
+                    let map = ShortcutMapper::new(inner.shortcut_map(&p));
+                    (p, Controller::new(e, desktop(&inner)), map)
+                });
                 if ctl.is_some() && hook.is_none() {
                     match tether_kvm::start_hook() {
                         Ok((h, hrx)) => {
@@ -131,23 +135,23 @@ fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
                 }
             }
             Cmd::Hook(ev) => {
-                let Some((peer, c)) = ctl.as_mut() else { continue };
+                let Some((peer, c, m)) = ctl.as_mut() else { continue };
                 let actions = c.on_hook(ev);
-                execute(&inner, hook.as_ref(), peer, actions);
+                execute(&inner, hook.as_ref(), peer, m, actions);
             }
             Cmd::PeerLeave { peer, pos } => {
-                if let Some((p, c)) = ctl.as_mut() {
+                if let Some((p, c, m)) = ctl.as_mut() {
                     if *p == peer {
                         let actions = c.on_peer_leave(pos);
-                        execute(&inner, hook.as_ref(), p, actions);
+                        execute(&inner, hook.as_ref(), p, m, actions);
                     }
                 }
             }
             Cmd::PeerGone(peer) => {
-                if let Some((p, c)) = ctl.as_mut() {
+                if let Some((p, c, m)) = ctl.as_mut() {
                     if *p == peer && c.is_remote() {
                         let actions = c.on_peer_leave(0.5);
-                        execute(&inner, hook.as_ref(), p, actions);
+                        execute(&inner, hook.as_ref(), p, m, actions);
                     }
                 }
             }
@@ -155,13 +159,17 @@ fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
     }
 }
 
-fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, peer: &str, actions: Vec<Action>) {
+fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, peer: &str, shortcuts: &mut ShortcutMapper, actions: Vec<Action>) {
     let s = inner.session(peer);
     for a in actions {
         match a {
             Action::Grab(g) => {
                 if let Some(h) = hook {
                     h.set_grab(g);
+                }
+                if !g {
+                    // Control came back: nothing typed there stays held.
+                    shortcuts.map(InputEvent::ReleaseAll);
                 }
                 *inner.kvm.active.lock().unwrap() = g.then(|| peer.to_string());
                 inner.emit(AgentEvent::Kvm { peer_id: peer.to_string(), active: g });
@@ -173,7 +181,9 @@ fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, peer: &str, acti
             }
             Action::Forward(ev) => {
                 if let Some(s) = &s {
-                    s.send_input(ev);
+                    for ev in shortcuts.map(ev) {
+                        s.send_input(ev);
+                    }
                 }
             }
             Action::Warp(x, y) => tether_input::warp_cursor(x, y),

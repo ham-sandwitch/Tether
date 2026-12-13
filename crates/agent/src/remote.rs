@@ -175,8 +175,8 @@ async fn run_viewer(
         Some(FromViewer::Hello { token: t }) if t == token => {}
         _ => bail!("viewer failed to authenticate"),
     }
-    let swap = inner.permissions(&s.peer_id).swap_ctrl_meta;
-    write_frame(&mut wr, &ToViewer::Start { title: format!("{} — Tether", s.name()), width, height, swap_ctrl_meta: swap }).await?;
+    let shortcuts = inner.shortcut_map(&s.peer_id);
+    write_frame(&mut wr, &ToViewer::Start { title: format!("{} — Tether", s.name()), width, height, shortcuts }).await?;
     inner.emit(AgentEvent::Viewing { peer_id: s.peer_id.clone(), active: true, reason: None });
     inner.emit(AgentEvent::PeersChanged);
 

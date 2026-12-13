@@ -31,6 +31,8 @@ pub struct PeerSession {
     pub kvm_in: AtomicBool,
     /// Answering a speed test from the peer.
     pub speed_busy: AtomicBool,
+    /// Sub-pixel pointer motion left over after applying pointer speed.
+    pointer_residual: Mutex<(f32, f32)>,
 }
 
 impl PeerSession {
@@ -258,6 +260,7 @@ fn register(
         view: Mutex::new(None),
         kvm_in: AtomicBool::new(false),
         speed_busy: AtomicBool::new(false),
+        pointer_residual: Mutex::new((0.0, 0.0)),
     });
     {
         let mut sessions = inner.sessions.lock().unwrap();
@@ -420,11 +423,30 @@ async fn accept_uni(inner: Arc<Inner>, s: Arc<PeerSession>) {
 }
 
 fn route_input(inner: &Arc<Inner>, s: &Arc<PeerSession>, ev: InputEvent) {
+    let ev = adjust_input(&inner.permissions(&s.peer_id), &mut s.pointer_residual.lock().unwrap(), ev);
     let host_target = s.host.lock().unwrap().as_ref().map(|h| h.geometry);
     if let Some(geo) = host_target {
         inner.features.inject(InjectMsg { ev, target: Some(geo), after: None });
     } else if s.kvm_in.load(Ordering::SeqCst) {
         crate::kvm::on_input(inner, s, ev);
+    }
+}
+
+/// Apply this computer's scroll direction and pointer speed for the peer
+/// that is controlling it. `residual` carries fractions of a pixel between
+/// moves so slow motion isn't lost.
+fn adjust_input(p: &Permissions, residual: &mut (f32, f32), ev: InputEvent) -> InputEvent {
+    match ev {
+        InputEvent::Scroll { dx, dy } if p.invert_scroll => InputEvent::Scroll { dx: -dx, dy: -dy },
+        InputEvent::MouseDelta { dx, dy } if p.pointer_speed != 100 => {
+            let k = p.pointer_speed.clamp(25, 400) as f32 / 100.0;
+            let x = dx as f32 * k + residual.0;
+            let y = dy as f32 * k + residual.1;
+            let (rx, ry) = (x.trunc(), y.trunc());
+            *residual = (x - rx, y - ry);
+            InputEvent::MouseDelta { dx: rx as i32, dy: ry as i32 }
+        }
+        ev => ev,
     }
 }
 
@@ -614,4 +636,38 @@ pub fn peer_addrs(inner: &Inner, p: &PairedPeer) -> Vec<SocketAddr> {
         }
     }
     addrs
+}
+
+#[cfg(test)]
+mod adjust_tests {
+    use super::*;
+
+    #[test]
+    fn scroll_can_be_reversed() {
+        let mut p = Permissions::default();
+        let mut r = (0.0, 0.0);
+        let ev = InputEvent::Scroll { dx: 1.0, dy: -2.0 };
+        assert_eq!(adjust_input(&p, &mut r, ev), ev);
+        p.invert_scroll = true;
+        assert_eq!(adjust_input(&p, &mut r, ev), InputEvent::Scroll { dx: -1.0, dy: 2.0 });
+    }
+
+    #[test]
+    fn pointer_speed_scales_and_keeps_slow_motion() {
+        let mut p = Permissions { pointer_speed: 150, ..Default::default() };
+        let mut r = (0.0, 0.0);
+        assert_eq!(adjust_input(&p, &mut r, InputEvent::MouseDelta { dx: 10, dy: -4 }), InputEvent::MouseDelta { dx: 15, dy: -6 });
+        // Half speed: four one-pixel moves still add up to two pixels.
+        p.pointer_speed = 50;
+        let total: i32 = (0..4)
+            .map(|_| match adjust_input(&p, &mut r, InputEvent::MouseDelta { dx: 1, dy: 0 }) {
+                InputEvent::MouseDelta { dx, .. } => dx,
+                _ => unreachable!(),
+            })
+            .sum();
+        assert_eq!(total, 2);
+        // Absolute moves (the remote screen window) are left alone.
+        let abs = InputEvent::MouseMove { x: 0.5, y: 0.5 };
+        assert_eq!(adjust_input(&p, &mut r, abs), abs);
+    }
 }

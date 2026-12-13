@@ -14,11 +14,12 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tether_codec::{H264Decoder, RgbaImage, VideoDecoder};
-use tether_proto::{InputEvent, Key, MouseButton};
+use tether_proto::{InputEvent, Key, MouseButton, ShortcutMap, ShortcutMapper};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ToViewer {
-    Start { title: String, width: u32, height: u32, swap_ctrl_meta: bool },
+    /// `shortcuts` translates keys typed in the window for the other system.
+    Start { title: String, width: u32, height: u32, shortcuts: ShortcutMap },
     Frame { data: Vec<u8>, keyframe: bool },
     End { reason: String },
 }
@@ -135,7 +136,7 @@ impl Blitter {
 }
 
 enum UserEvent {
-    Start { title: String, width: u32, height: u32, swap: bool },
+    Start { title: String, width: u32, height: u32, shortcuts: ShortcutMap },
     Frame(RgbaImage),
     End(String),
 }
@@ -149,11 +150,18 @@ struct App {
     blitter: Blitter,
     title: String,
     size: (u32, u32),
-    swap: bool,
+    shortcuts: ShortcutMapper,
     scroll_px: (f64, f64),
 }
 
 impl App {
+    /// Let go of every key and button, and forget held shortcuts.
+    fn release_all(&mut self) {
+        for ev in self.shortcuts.map(InputEvent::ReleaseAll) {
+            self.send(FromViewer::Input(ev));
+        }
+    }
+
     fn send(&self, m: FromViewer) {
         if let Ok(mut s) = self.out.lock() {
             let _ = write_msg(&mut *s, &m);
@@ -197,10 +205,13 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, el: &winit::event_loop::ActiveEventLoop, ev: UserEvent) {
         match ev {
-            UserEvent::Start { title, width, height, swap } => {
+            UserEvent::Start { title, width, height, shortcuts } => {
                 self.title = title;
                 self.size = (width, height);
-                self.swap = swap;
+                if self.shortcuts.map_kind() != shortcuts {
+                    self.release_all();
+                    self.shortcuts = ShortcutMapper::new(shortcuts);
+                }
                 if let Some(w) = &self.window {
                     w.set_title(&self.title);
                 }
@@ -222,7 +233,7 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
         use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
         match event {
             WindowEvent::CloseRequested => {
-                self.send(FromViewer::Input(InputEvent::ReleaseAll));
+                self.release_all();
                 self.send(FromViewer::Closed);
                 el.exit();
             }
@@ -232,7 +243,7 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                     w.request_redraw();
                 }
             }
-            WindowEvent::Focused(false) => self.send(FromViewer::Input(InputEvent::ReleaseAll)),
+            WindowEvent::Focused(false) => self.release_all(),
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some((x, y)) = self.placement.normalize(position.x, position.y) {
                     self.send(FromViewer::Input(InputEvent::MouseMove { x, y }));
@@ -273,11 +284,11 @@ impl winit::application::ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
-                    if let Some(mut key) = map_key(code) {
-                        if self.swap {
-                            key = key.swap_ctrl_meta();
+                    if let Some(key) = map_key(code) {
+                        let down = event.state == ElementState::Pressed;
+                        for ev in self.shortcuts.map(InputEvent::Key { key, down }) {
+                            self.send(FromViewer::Input(ev));
                         }
-                        self.send(FromViewer::Input(InputEvent::Key { key, down: event.state == ElementState::Pressed }));
                     }
                 }
             }
@@ -297,7 +308,7 @@ pub fn run(addr: &str, token: &str) -> Result<()> {
     write_msg(&mut *out.lock().unwrap(), &FromViewer::Hello { token: token.to_string() })?;
 
     // Wait for Start so the window opens at the right size and title.
-    let Some(ToViewer::Start { title, width, height, swap_ctrl_meta }) = read_msg(&mut reader)? else {
+    let Some(ToViewer::Start { title, width, height, shortcuts }) = read_msg(&mut reader)? else {
         bail!("agent did not start the session");
     };
 
@@ -326,8 +337,8 @@ pub fn run(addr: &str, token: &str) -> Result<()> {
                         let _ = write_msg(&mut *out2.lock().unwrap(), &FromViewer::RequestKeyframe);
                     }
                 },
-                Ok(Some(ToViewer::Start { title, width, height, swap_ctrl_meta })) => {
-                    let _ = proxy.send_event(UserEvent::Start { title, width, height, swap: swap_ctrl_meta });
+                Ok(Some(ToViewer::Start { title, width, height, shortcuts })) => {
+                    let _ = proxy.send_event(UserEvent::Start { title, width, height, shortcuts });
                 }
                 Ok(Some(ToViewer::End { reason })) => {
                     let _ = proxy.send_event(UserEvent::End(reason));
@@ -350,7 +361,7 @@ pub fn run(addr: &str, token: &str) -> Result<()> {
         blitter: Blitter::default(),
         title,
         size: (width, height),
-        swap: swap_ctrl_meta,
+        shortcuts: ShortcutMapper::new(shortcuts),
         scroll_px: (0.0, 0.0),
     };
     el.run_app(&mut app)?;

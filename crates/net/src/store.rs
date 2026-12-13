@@ -14,6 +14,16 @@ pub enum RemotePolicy {
     Deny,
 }
 
+/// How keyboard shortcuts carry over to the other computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Shortcuts {
+    /// Translate to the other system's (Ctrl+C becomes Cmd+C on a Mac, …).
+    #[default]
+    Natural,
+    /// Send keys exactly as pressed.
+    AsIs,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Permissions {
@@ -24,8 +34,13 @@ pub struct Permissions {
     pub files: bool,
     pub system_actions: bool,
     pub kvm: bool,
-    /// Swap Ctrl and Cmd/Win when sending input to this peer.
-    pub swap_ctrl_meta: bool,
+    /// Shortcuts when this computer's keyboard controls the peer.
+    pub shortcuts: Shortcuts,
+    /// When the peer controls this computer: reverse its scroll direction.
+    pub invert_scroll: bool,
+    /// When the peer's mouse moves the pointer here (shared keyboard and
+    /// mouse): speed in percent.
+    pub pointer_speed: u32,
     /// Which edge of this machine's screens the peer sits beyond (KVM).
     pub kvm_edge: Option<Edge>,
     /// When viewing *this peer's* screen: the most video bitrate to ask for,
@@ -42,7 +57,9 @@ impl Default for Permissions {
             files: true,
             system_actions: false,
             kvm: false,
-            swap_ctrl_meta: false,
+            shortcuts: Shortcuts::Natural,
+            invert_scroll: false,
+            pointer_speed: 100,
             kvm_edge: None,
             view_quality_kbps: 0,
         }

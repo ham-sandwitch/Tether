@@ -83,6 +83,24 @@ async function updatePerms(peer, patch) {
   await call("set_permissions", { peerId: peer.id, permissions: perms });
 }
 
+function shortcutsSelect(peer) {
+  const sel = h("select", {},
+    h("option", { value: "Natural" }, "Natural (Ctrl+C ↔ ⌘C)"),
+    h("option", { value: "AsIs" }, "Exactly as typed"));
+  sel.value = peer.permissions.shortcuts || "Natural";
+  sel.addEventListener("change", () => updatePerms(peer, { shortcuts: sel.value }));
+  return h("label", { title: "Natural turns Windows shortcuts into their Mac equivalents and back: Ctrl+C becomes ⌘C, Home becomes ⌘←, Alt+Tab becomes ⌘Tab." },
+    "Shortcuts when I control it", sel);
+}
+
+function pointerSpeedSelect(peer) {
+  const sel = h("select", {}, ...[50, 75, 100, 125, 150, 200].map((v) =>
+    h("option", { value: String(v) }, v === 100 ? "Normal" : `${v}%`)));
+  sel.value = String(peer.permissions.pointer_speed || 100);
+  sel.addEventListener("change", () => updatePerms(peer, { pointer_speed: Number(sel.value) }));
+  return h("label", {}, "Pointer speed when it controls this computer", sel);
+}
+
 function remoteSelect(peer) {
   const sel = h("select", {},
     h("option", { value: "Ask" }, "Ask me"),
@@ -195,7 +213,9 @@ function peerCard(p) {
       permToggle(p, "files", "Accept files from it"),
       permToggle(p, "system_actions", "May lock / sleep / restart this computer"),
       edgeSelect(p),
-      permToggle(p, "swap_ctrl_meta", "Swap Ctrl and ⌘/Win when I control it"),
+      shortcutsSelect(p),
+      permToggle(p, "invert_scroll", "Reverse scrolling when it controls this computer"),
+      pointerSpeedSelect(p),
       h("div", { class: "row" },
         h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Restart") }, "Restart it"),
         h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Shutdown") }, "Shut it down"),

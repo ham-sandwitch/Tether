@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod input;
-pub use input::{InputEvent, Key, MouseButton};
+pub use input::{InputEvent, Key, MouseButton, ShortcutMap, ShortcutMapper};
 
 /// Bumped on any incompatible change to the messages below.
 pub const PROTOCOL_VERSION: u16 = 1;

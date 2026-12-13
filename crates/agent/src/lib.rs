@@ -153,6 +153,14 @@ impl Inner {
         self.peer(peer_id).map(|p| p.permissions).unwrap_or_default()
     }
 
+    /// How shortcuts typed here should carry over to `peer_id`.
+    pub fn shortcut_map(&self, peer_id: &str) -> tether_proto::ShortcutMap {
+        match self.peer(peer_id) {
+            Some(p) if p.permissions.shortcuts == tether_net::Shortcuts::Natural => tether_proto::ShortcutMap::natural(Os::current(), p.os),
+            _ => tether_proto::ShortcutMap::AsIs,
+        }
+    }
+
     pub fn device_info(&self) -> DeviceInfo {
         self.info.lock().unwrap().clone()
     }
