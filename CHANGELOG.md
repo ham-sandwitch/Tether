@@ -4,7 +4,9 @@ Each release's notes are taken from its section here and shown on the
 release page and in Tether's update banner. Write them for the person using
 Tether: what they'll notice, and anything they need to do.
 
-## Unreleased
+## 0.1.11
+
+0.1.11 connects to 0.1.10, so you can update one computer at a time. Only the Mac needs 0.1.11 for lid-closed use.
 
 - **Use a MacBook with its lid closed.** Turn on "Keep running with the lid closed" in Settings on the Mac (it asks for your password once). While the other computer is connected, closing the lid no longer puts the Mac to sleep, and the screen you view becomes one the size of your viewer window, so going full screen matches your PC's resolution. Opening the lid switches back to the built-in screen. Keep the Mac on its charger.
 
