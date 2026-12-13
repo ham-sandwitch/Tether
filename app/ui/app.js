@@ -649,6 +649,8 @@ function fillSettings() {
   f.kvm_block_corners.checked = s.kvm_block_corners ?? false;
   f.kvm_fullscreen_guard.checked = s.kvm_fullscreen_guard ?? true;
   f.keep_awake.checked = s.keep_awake ?? true;
+  f.share_audio.checked = s.share_audio ?? true;
+  f.play_remote_audio.checked = s.play_remote_audio ?? true;
   f.on_kvm_enter.value = s.on_kvm_enter ?? "";
   f.on_kvm_leave.value = s.on_kvm_leave ?? "";
 }
@@ -663,6 +665,8 @@ $("#settings").addEventListener("submit", async (e) => {
     kvm_block_corners: f.kvm_block_corners.checked,
     kvm_fullscreen_guard: f.kvm_fullscreen_guard.checked,
     keep_awake: f.keep_awake.checked,
+    share_audio: f.share_audio.checked,
+    play_remote_audio: f.play_remote_audio.checked,
     on_kvm_enter: f.on_kvm_enter.value.trim(),
     on_kvm_leave: f.on_kvm_leave.value.trim(),
     device_name: f.device_name.value.trim(),

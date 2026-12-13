@@ -23,6 +23,7 @@ tether-net = { version = "0.1.0", path = "../net" }
 tether-notify = { version = "0.1.0", path = "../notify" }
 tether-proto = { version = "0.1.0", path = "../proto" }
 tether-system = { version = "0.1.0", path = "../system" }
+tether-audio = { path = "../audio" }
 tether-viewer = { version = "0.1.0", path = "../viewer" }
 tokio = { version = "1.53.4", features = ["full"] }
 tracing = "0.1.44"

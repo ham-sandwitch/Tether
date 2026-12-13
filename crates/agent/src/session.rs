@@ -439,6 +439,7 @@ async fn accept_uni(inner: Arc<Inner>, s: Arc<PeerSession>) {
                         route_input(&inner, &s, ev);
                     }
                 }
+                Ok(StreamKind::Audio) => crate::remote::play_audio(&inner, &s, r).await,
                 _ => {}
             }
         });

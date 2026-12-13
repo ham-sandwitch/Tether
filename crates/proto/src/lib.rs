@@ -52,6 +52,9 @@ pub enum StreamKind {
     /// Fetch one file of a copied file list (bidirectional): a [`ClipboardFetch`]
     /// from the opener, then a file transfer as for [`StreamKind::File`].
     ClipboardFetch = 7,
+    /// System audio while a remote-desktop session runs (unidirectional,
+    /// host to viewer): [`AudioPacket`]s. Older versions ignore it.
+    Audio = 8,
 }
 
 /// Which copied file to send: entry `index` of the list with `hash`.
@@ -94,6 +97,7 @@ impl TryFrom<u8> for StreamKind {
             5 => Self::Input,
             6 => Self::SpeedTest,
             7 => Self::ClipboardFetch,
+            8 => Self::Audio,
             o => return Err(ProtoError::UnknownStream(o)),
         })
     }
@@ -281,6 +285,14 @@ pub enum FileMsg {
     Accept { offset: u64 },
     Decline { reason: String },
     Done { ok: bool, error: Option<String> },
+}
+
+/// About 10 ms of interleaved 16-bit PCM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPacket {
+    pub rate: u32,
+    pub channels: u16,
+    pub samples: Vec<i16>,
 }
 
 /// One piece of an encoded video frame, sent as a QUIC datagram.

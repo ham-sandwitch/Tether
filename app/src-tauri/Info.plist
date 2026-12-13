@@ -4,6 +4,8 @@
 <dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Tether finds and connects to your other computers on this network.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Tether sends this Mac's sound to your other computer while it views this screen.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_tether._udp</string>

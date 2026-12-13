@@ -30,6 +30,10 @@ pub struct Settings {
     /// Keep this computer's screen on while another computer views or
     /// controls it.
     pub keep_awake: bool,
+    /// Send this computer's sound along with its screen.
+    pub share_audio: bool,
+    /// Play the other computer's sound while viewing it.
+    pub play_remote_audio: bool,
     /// Run when another computer's keyboard and mouse take over this one.
     pub on_kvm_enter: String,
     /// Run when they go back.
@@ -68,6 +72,8 @@ impl Default for Settings {
             kvm_block_corners: false,
             kvm_fullscreen_guard: true,
             keep_awake: true,
+            share_audio: true,
+            play_remote_audio: true,
             on_kvm_enter: String::new(),
             on_kvm_leave: String::new(),
         }
