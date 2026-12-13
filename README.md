@@ -67,17 +67,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the tests on Linux, Windows and
 
 ### Releasing
 
-The app checks `https://api.github.com/repos/ham-sandwitch/Tether/releases/latest` once a day (and from **Settings → Check for updates**). When the latest release is newer than the running version, it shows a banner linking to the release page. To publish a release, set the same version in `Cargo.toml` (`workspace.package.version`) and `app/src-tauri/tauri.conf.json`, commit, then push a matching tag:
-
-```bash
-git tag v0.2.0
-```
-
-```bash
-git push origin v0.2.0
-```
-
-Or, on github.com, open **Releases → Draft a new release**, type the tag (e.g. `v0.1.1`) and choose **Create new tag on publish**, then **Publish release**. Either way CI builds the installers and attaches them to the release (it takes 15–30 minutes). It refuses to publish if the tag doesn't match the app version.
+The app checks `https://api.github.com/repos/ham-sandwitch/Tether/releases/latest` once a day (and from **Settings → Check for updates**). When the latest release is newer than the running version, it shows a banner linking to the release page. To publish a release, set the same new version in `Cargo.toml` (`workspace.package.version`) and `app/src-tauri/tauri.conf.json`, then push to `main`. When that version has no release yet, CI builds the installers and publishes them as release `v<version>`, creating the tag (it takes 15–30 minutes). Pushing a `v*` tag, or creating a release on github.com, also works; CI refuses if the tag doesn't match the app version.
 
 `tetherd` is a headless agent with a text console, useful for debugging:
 

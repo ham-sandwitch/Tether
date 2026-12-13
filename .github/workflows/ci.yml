@@ -66,34 +66,56 @@ jobs:
 
   release:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A push of a v* tag publishes that version. A push to main publishes the
+    # app's version if it has no release yet, so bumping the version in
+    # Cargo.toml and tauri.conf.json is enough to ship it.
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     needs: bundle
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
-      - name: Check the tag matches the app version
+      - name: Decide what to publish
+        id: plan
         run: |
           app=$(jq -r .version app/src-tauri/tauri.conf.json)
-          if [ "v$app" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the app version $app in tauri.conf.json"
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$app" != "$cargo" ]; then
+            echo "::error::version $app in tauri.conf.json differs from $cargo in Cargo.toml"
             exit 1
           fi
+          tag="v$app"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$tag" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the app version $app"
+              exit 1
+            fi
+          elif gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is already released; nothing to publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v5
+        if: steps.plan.outputs.publish == 'true'
         with:
           path: dist
           merge-multiple: true
       - name: Create release
+        if: steps.plan.outputs.publish == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
           files=$(find dist -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' \))
           echo "$files"
           # The release may already exist if it was created on github.com
           # (which also creates the tag); then just attach the installers.
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $files --clobber
           else
-            gh release create "$GITHUB_REF_NAME" --title "Tether ${GITHUB_REF_NAME#v}" --generate-notes $files
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "Tether ${TAG#v}" --generate-notes $files
           fi
