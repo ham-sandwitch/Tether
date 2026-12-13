@@ -88,6 +88,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          find dist -type f
-          gh release create "$GITHUB_REF_NAME" --title "Tether ${GITHUB_REF_NAME#v}" --generate-notes \
-            $(find dist -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' \))
+          files=$(find dist -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' \))
+          echo "$files"
+          # The release may already exist if it was created on github.com
+          # (which also creates the tag); then just attach the installers.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --title "Tether ${GITHUB_REF_NAME#v}" --generate-notes $files
+          fi

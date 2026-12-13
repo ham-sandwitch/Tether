@@ -77,7 +77,7 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-CI builds the installers and publishes them as a GitHub release. It refuses to publish if the tag doesn't match the app version.
+Or, on github.com, open **Releases → Draft a new release**, type the tag (e.g. `v0.1.1`) and choose **Create new tag on publish**, then **Publish release**. Either way CI builds the installers and attaches them to the release (it takes 15–30 minutes). It refuses to publish if the tag doesn't match the app version.
 
 `tetherd` is a headless agent with a text console, useful for debugging:
 
