@@ -63,6 +63,7 @@ async function refresh() {
   state.settings = s.settings;
   state.os = s.os;
   state.displays = s.displays || [];
+  state.notifyProblem = s.notify_problem;
   $("#me").textContent = `${s.settings.device_name} · ${OS_NAMES[s.os] || ""}`;
   state.addresses = s.addresses;
   const addrs = s.addresses.length ? s.addresses.join(", ") : "not connected to a network";
@@ -690,9 +691,9 @@ async function renderPermissions() {
       h("button", { class: "small", onclick: () => call("open_privacy_settings", { pane: "localnetwork" }) }, "Open settings")));
   }
   if (state.firewallOk === false) rows.push(firewallRow());
-  if (state.notifyWarning) {
+  if (state.notifyProblem) {
     rows.push(row(mac ? "Full Disk Access (notifications)" : "Notification access", false, mac ? "files" : "notifications",
-      state.notifyWarning.detail || ""));
+      state.notifyProblem));
   }
   if (!rows.length) rows.push(h("p", { class: "muted small" }, "Nothing else is needed on this computer."));
   $("#perms").replaceChildren(...rows);
