@@ -47,7 +47,7 @@ fn backends(f: &Fakes) -> Backends {
         screen: Arc::new(|_, fps| Ok(Box::new(TestPattern::new(320, 240, fps)) as Box<dyn ScreenSource>)),
         displays: Arc::new(|| {
             vec![(
-                DisplayInfo { id: 0, name: "Test".into(), width: 640, height: 480, primary: true },
+                DisplayInfo { id: 0, name: "Test".into(), width: 640, height: 480, primary: true, frame: tether_proto::Frame { x: 0, y: 0, w: 640, h: 480 } },
                 DisplayGeometry { x: 0, y: 0, width: 640, height: 480 },
             )]
         }),
@@ -412,4 +412,33 @@ async fn offline_peers_explain_and_reconnect() {
     assert_eq!(view(&a).last_addr, Some(b2.local_addr().unwrap().to_string()));
     a.reconnect(&idb).await.unwrap();
     drop(b2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arranged_screens_mirror_on_the_other_computer() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let b = agent(db.path(), &fakes).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+
+    // Each side sees the other's screens, with their place in its coordinates.
+    let peer = a.peers().into_iter().find(|p| p.id == idb).unwrap();
+    assert_eq!(peer.displays.len(), 1);
+    assert_eq!(peer.displays[0].frame, tether_proto::Frame { x: 0, y: 0, w: 640, h: 480 });
+    assert_eq!(a.displays()[0].frame.w, 640);
+
+    // B to the right of A and a little lower; on B, A is to the left and higher.
+    let mut perms = peer.permissions.unwrap();
+    perms.kvm = true;
+    perms.layout = Some(tether_net::Layout { dx: 640, dy: 100 });
+    a.set_permissions(&idb, perms).unwrap();
+    let mirrored = || b.peers().into_iter().find(|p| p.id == ida).and_then(|p| p.permissions).and_then(|p| p.layout);
+    wait_for("layout on B", || mirrored().is_some()).await;
+    assert_eq!(mirrored(), Some(tether_net::Layout { dx: -640, dy: -100 }));
+    // Sharing stays B's own choice.
+    assert!(!b.peers().into_iter().find(|p| p.id == ida).unwrap().permissions.unwrap().kvm);
 }

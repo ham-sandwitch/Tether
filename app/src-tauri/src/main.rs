@@ -27,6 +27,7 @@ struct AppState {
     settings: Settings,
     peers: Vec<PeerView>,
     os: tether_proto::Os,
+    displays: Vec<tether_proto::DisplayInfo>,
 }
 
 #[tauri::command]
@@ -37,6 +38,7 @@ fn get_state(agent: State<'_, Agent>) -> CmdResult<AppState> {
         settings: agent.settings(),
         peers: agent.peers(),
         os: tether_proto::Os::current(),
+        displays: agent.displays(),
     })
 }
 

@@ -76,6 +76,8 @@ pub struct PeerView {
     pub last_error: Option<String>,
     /// Where it was last connected, e.g. "192.168.1.20:47800".
     pub last_addr: Option<String>,
+    /// Its screens, while connected.
+    pub displays: Vec<tether_proto::DisplayInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +165,11 @@ impl Inner {
 
     pub fn device_info(&self) -> DeviceInfo {
         self.info.lock().unwrap().clone()
+    }
+
+    /// This computer's screens right now.
+    pub fn displays(&self) -> Vec<tether_proto::DisplayInfo> {
+        (self.backends.displays)().into_iter().map(|(d, _)| d).collect()
     }
 
     pub fn my_id(&self) -> String {
@@ -268,6 +275,11 @@ impl Agent {
         self.inner.my_id()
     }
 
+    /// This computer's screens, for arranging them next to another's.
+    pub fn displays(&self) -> Vec<tether_proto::DisplayInfo> {
+        self.inner.displays()
+    }
+
     /// Addresses other computers on the local network can reach this one at.
     pub fn local_addresses(&self) -> Vec<SocketAddr> {
         let port = self.inner.node.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
@@ -320,6 +332,7 @@ impl Agent {
                     link: p.link,
                     last_error: if s.is_some() { None } else { errors.get(&p.id).cloned() },
                     last_addr: p.last_addr.map(|a| a.to_string()),
+                    displays: s.map(|s| s.displays()).unwrap_or_default(),
                 }
             })
             .collect();
@@ -340,6 +353,7 @@ impl Agent {
                     link: None,
                     last_error: None,
                     last_addr: None,
+                    displays: Vec::new(),
                 });
             }
         }
@@ -401,8 +415,14 @@ impl Agent {
 
     pub fn set_permissions(&self, peer_id: &str, perms: Permissions) -> Result<()> {
         let _rt = self.inner.rt.enter();
+        let before = self.inner.peer(peer_id).map(|p| p.permissions.layout);
+        let layout = perms.layout;
         if !self.inner.store.lock().unwrap().update(peer_id, |p| p.permissions = perms)? {
             bail!("not paired with {peer_id}");
+        }
+        if let (Some(l), Some(s)) = (layout.filter(|_| before != Some(layout)), self.inner.session(peer_id)) {
+            // The other computer keeps the same arrangement, seen from its side.
+            let _ = s.send(Control::Layout { dx: l.dx, dy: l.dy });
         }
         kvm::refresh(&self.inner);
         self.inner.emit(AgentEvent::PeersChanged);

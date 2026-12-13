@@ -62,6 +62,7 @@ async function refresh() {
   state.peers = s.peers;
   state.settings = s.settings;
   state.os = s.os;
+  state.displays = s.displays || [];
   $("#me").textContent = `${s.settings.device_name} · ${OS_NAMES[s.os] || ""}`;
   state.addresses = s.addresses;
   const addrs = s.addresses.length ? s.addresses.join(", ") : "not connected to a network";
@@ -150,17 +151,145 @@ async function runSpeedTest(p) {
   refresh();
 }
 
-function edgeSelect(peer) {
-  const sel = h("select", {},
-    h("option", { value: "" }, "Off"),
-    h("option", { value: "Left" }, "Left of this screen"),
-    h("option", { value: "Right" }, "Right of this screen"),
-    h("option", { value: "Top" }, "Above this screen"),
-    h("option", { value: "Bottom" }, "Below this screen"));
-  sel.value = peer.permissions.kvm && peer.permissions.kvm_edge ? peer.permissions.kvm_edge : "";
-  sel.addEventListener("change", () =>
-    updatePerms(peer, { kvm: sel.value !== "", kvm_edge: sel.value || null }));
-  return h("label", {}, "Share keyboard & mouse (device sits…)", sel);
+// ------------------------------------------------------ arranging screens
+// Screens are rectangles in each computer's pointer coordinates. A layout is
+// the offset {dx, dy} that places the other computer's screens among ours.
+
+const frames = (displays) => (displays || []).map((d) => d.frame).filter((f) => f && f.w > 0 && f.h > 0);
+
+function bounds(rects) {
+  const x0 = Math.min(...rects.map((r) => r.x)), y0 = Math.min(...rects.map((r) => r.y));
+  const x1 = Math.max(...rects.map((r) => r.x + r.w)), y1 = Math.max(...rects.map((r) => r.y + r.h));
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+// Next to one edge of ours, centred (how older versions placed it).
+function besideEdge(edge, mine, theirs) {
+  const l = bounds(mine), p = bounds(theirs);
+  const cx = Math.round(l.x + (l.w - p.w) / 2 - p.x), cy = Math.round(l.y + (l.h - p.h) / 2 - p.y);
+  switch (edge) {
+    case "Left": return { dx: l.x - p.w - p.x, dy: cy };
+    case "Top": return { dx: cx, dy: l.y - p.h - p.y };
+    case "Bottom": return { dx: cx, dy: l.y + l.h - p.y };
+    default: return { dx: l.x + l.w - p.x, dy: cy };
+  }
+}
+
+const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+const clampNum = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+// Move their screens to the nearest place where one of them touches one of
+// ours along a side (sharing at least a quarter of the shorter side) and
+// none of them overlap ours.
+function snapLayout(mine, theirs, at) {
+  let best = null;
+  const consider = (dx, dy) => {
+    dx = Math.round(dx); dy = Math.round(dy);
+    const placed = theirs.map((t) => ({ ...t, x: t.x + dx, y: t.y + dy }));
+    if (placed.some((t) => mine.some((m) => overlaps(t, m)))) return;
+    const d = Math.hypot(dx - at.dx, dy - at.dy);
+    if (!best || d < best.d) best = { dx, dy, d };
+  };
+  for (const m of mine) {
+    for (const t of theirs) {
+      const mh = Math.min(m.h, t.h) / 4, mw = Math.min(m.w, t.w) / 4;
+      const dyFree = clampNum(at.dy, m.y - t.h + mh - t.y, m.y + m.h - mh - t.y);
+      const dxFree = clampNum(at.dx, m.x - t.w + mw - t.x, m.x + m.w - mw - t.x);
+      consider(m.x + m.w - t.x, dyFree); // right of m
+      consider(m.x - t.w - t.x, dyFree); // left of m
+      consider(dxFree, m.y + m.h - t.y); // below m
+      consider(dxFree, m.y - t.h - t.y); // above m
+    }
+  }
+  return best ? { dx: best.dx, dy: best.dy } : at;
+}
+
+let arranging = null;
+
+function openArrange(p) {
+  const mine = frames(state.displays), theirs = frames(p.displays);
+  if (!mine.length || !theirs.length) return toast("Connect to it first, so Tether knows its screens");
+  const perms = p.permissions;
+  const start = perms.layout ? { ...perms.layout } : besideEdge(perms.kvm_edge || "Right", mine, theirs);
+  arranging = { peer: p, mine, theirs, at: snapLayout(mine, theirs, start) };
+  $("#arrange-help").textContent = `Drag ${p.name}'s screens to where they sit on your desk.`;
+  $("#arrange-off").classList.toggle("hidden", !perms.kvm);
+  // Room around our screens to drag theirs anywhere alongside.
+  const m = bounds(mine), t = bounds(theirs);
+  const area = $("#arrange-area");
+  const world = { x: m.x - t.w - 40, y: m.y - t.h - 40, w: m.w + 2 * t.w + 80, h: m.h + 2 * t.h + 80 };
+  $("#dlg-arrange").showModal();
+  const box = area.getBoundingClientRect();
+  const scale = Math.min(box.width / world.w, box.height / world.h);
+  arranging.view = {
+    scale,
+    ox: (box.width - world.w * scale) / 2 - world.x * scale,
+    oy: (box.height - world.h * scale) / 2 - world.y * scale,
+  };
+  drawArrange();
+}
+
+function drawArrange() {
+  const { mine, theirs, at, view, peer } = arranging;
+  const area = $("#arrange-area");
+  area.replaceChildren();
+  const place = (r, dx, dy, cls, label) => {
+    const el = h("div", { class: `screen ${cls}`, title: label }, label);
+    Object.assign(el.style, {
+      left: `${view.ox + (r.x + dx) * view.scale}px`, top: `${view.oy + (r.y + dy) * view.scale}px`,
+      width: `${r.w * view.scale}px`, height: `${r.h * view.scale}px`,
+    });
+    area.append(el);
+    return el;
+  };
+  const names = (displays, i) => (displays.filter((d) => d.frame?.w > 0)[i] || {}).name || "";
+  mine.forEach((r, i) => place(r, 0, 0, "mine", names(state.displays, i) || "This computer"));
+  theirs.forEach((r, i) => {
+    const el = place(r, at.dx, at.dy, "theirs", i === 0 ? peer.name : names(peer.displays, i));
+    el.addEventListener("pointerdown", startDrag);
+  });
+}
+
+function startDrag(e) {
+  e.preventDefault();
+  const area = $("#arrange-area");
+  const from = { x: e.clientX, y: e.clientY, at: { ...arranging.at } };
+  area.classList.add("dragging");
+  const move = (ev) => {
+    const k = arranging.view.scale;
+    arranging.at = { dx: Math.round(from.at.dx + (ev.clientX - from.x) / k), dy: Math.round(from.at.dy + (ev.clientY - from.y) / k) };
+    drawArrange();
+  };
+  const up = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    area.classList.remove("dragging");
+    arranging.at = snapLayout(arranging.mine, arranging.theirs, arranging.at);
+    drawArrange();
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+
+$("#arrange-cancel").addEventListener("click", () => $("#dlg-arrange").close());
+$("#arrange-save").addEventListener("click", async () => {
+  const { peer, at } = arranging;
+  $("#dlg-arrange").close();
+  await updatePerms(peer, { kvm: true, layout: { dx: at.dx, dy: at.dy }, kvm_edge: null });
+  toast(`Keyboard & mouse shared with ${peer.name}`);
+});
+$("#arrange-off").addEventListener("click", async () => {
+  $("#dlg-arrange").close();
+  await updatePerms(arranging.peer, { kvm: false });
+});
+
+function kvmRow(p) {
+  const on = p.permissions.kvm && (p.permissions.layout || p.permissions.kvm_edge);
+  const ready = p.online && frames(p.displays).length > 0;
+  return h("div", { class: "row" },
+    h("span", { class: "grow" }, "Share keyboard & mouse", h("span", { class: "small muted" }, on ? " · On" : " · Off")),
+    h("button", { class: "small", disabled: !ready, title: ready ? "" : "Connect to it first", onclick: () => openArrange(p) },
+      on ? "Arrange screens…" : "Set up…"));
 }
 
 function peerCard(p) {
@@ -212,7 +341,7 @@ function peerCard(p) {
       permToggle(p, "notifications", "Sync notifications"),
       permToggle(p, "files", "Accept files from it"),
       permToggle(p, "system_actions", "May lock / sleep / restart this computer"),
-      edgeSelect(p),
+      kvmRow(p),
       shortcutsSelect(p),
       permToggle(p, "invert_scroll", "Reverse scrolling when it controls this computer"),
       pointerSpeedSelect(p),

@@ -8,11 +8,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use tether_capture::DisplayGeometry;
 use tether_kvm::{Action, Controller, HookEvent, Rect, Receiver};
-use tether_proto::{Control, Edge, InputEvent, ShortcutMapper};
+use tether_net::Permissions;
+use tether_proto::{Control, Frame, InputEvent, ShortcutMapper};
 
 enum Cmd {
     Hook(HookEvent),
-    PeerLeave { peer: String, pos: f32 },
+    /// The peer handed control back at (x, y) in its own coordinates.
+    PeerLeave { peer: String, x: f64, y: f64 },
     PeerGone(String),
     Reconfigure,
 }
@@ -42,27 +44,46 @@ impl KvmState {
     }
 }
 
-fn desktop(inner: &Inner) -> Rect {
+/// This computer's screens, in pointer coordinates.
+fn local_screens(inner: &Inner) -> Vec<Rect> {
     let rects: Vec<Rect> = (inner.backends.displays)()
         .iter()
         .map(|(_, g)| Rect { x: g.x as f64, y: g.y as f64, w: g.width as f64, h: g.height as f64 })
         .collect();
-    Rect::union(&rects).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 })
+    if rects.is_empty() {
+        vec![Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }]
+    } else {
+        rects
+    }
 }
 
 fn as_geometry(r: Rect) -> DisplayGeometry {
     DisplayGeometry { x: r.x as i32, y: r.y as i32, width: r.w as u32, height: r.h as u32 }
 }
 
-/// The paired peer this machine shares its keyboard/mouse with, if any.
-fn configured(inner: &Inner) -> Option<(String, Edge)> {
-    inner
-        .store
-        .lock()
-        .unwrap()
-        .all()
-        .iter()
-        .find_map(|p| if p.permissions.kvm { p.permissions.kvm_edge.map(|e| (p.id.clone(), e)) } else { None })
+/// Where `peer`'s screens sit among this computer's: the arranged layout,
+/// or next to the edge chosen in older versions.
+pub fn peer_offset(perms: &Permissions, local: &[Rect], peer: &[Rect]) -> Option<(f64, f64)> {
+    if let Some(l) = perms.layout {
+        return Some((l.dx as f64, l.dy as f64));
+    }
+    perms.kvm_edge.map(|e| tether_kvm::beside(e, local, peer))
+}
+
+/// The connected peer this machine shares its keyboard/mouse with, its
+/// screens placed among ours, and the offset used to place them.
+fn configured(inner: &Inner) -> Option<(String, Vec<Rect>, (f64, f64))> {
+    let local = local_screens(inner);
+    let peers = inner.store.lock().unwrap().all().to_vec();
+    peers.iter().filter(|p| p.permissions.kvm).find_map(|p| {
+        let s = inner.session(&p.id)?;
+        let theirs: Vec<Rect> = s.displays().into_iter().map(|d| Rect::from(d.frame)).filter(|r| r.w > 0.0).collect();
+        if theirs.is_empty() {
+            return None;
+        }
+        let (dx, dy) = peer_offset(&p.permissions, &local, &theirs)?;
+        Some((p.id.clone(), theirs.iter().map(|r| r.offset(dx, dy)).collect(), (dx, dy)))
+    })
 }
 
 pub fn start(inner: &Arc<Inner>) {
@@ -83,6 +104,10 @@ pub fn refresh(inner: &Inner) {
 
 pub fn peer_gone(inner: &Inner, peer_id: &str) {
     inner.kvm.send(Cmd::PeerGone(peer_id.to_string()));
+    stop_receiving(inner, peer_id);
+}
+
+fn stop_receiving(inner: &Inner, peer_id: &str) {
     let mut r = inner.kvm.receiving.lock().unwrap();
     if r.as_ref().map(|(p, _)| p == peer_id).unwrap_or(false) {
         *r = None;
@@ -92,28 +117,38 @@ pub fn peer_gone(inner: &Inner, peer_id: &str) {
     }
 }
 
-pub fn on_peer_leave(inner: &Inner, peer_id: &str, pos: f32) {
-    inner.kvm.send(Cmd::PeerLeave { peer: peer_id.to_string(), pos });
+pub fn on_peer_leave(inner: &Inner, peer_id: &str, x: f64, y: f64) {
+    inner.kvm.send(Cmd::PeerLeave { peer: peer_id.to_string(), x, y });
+    // The hotkey on the other computer also ends our side of it.
+    stop_receiving(inner, peer_id);
+}
+
+/// The peer being driven right now.
+struct Driving {
+    peer: String,
+    ctl: Controller,
+    shortcuts: ShortcutMapper,
+    /// Added to the peer's coordinates to place its screens among ours.
+    offset: (f64, f64),
 }
 
 fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
     let mut hook: Option<tether_kvm::InputHook> = None;
-    // The peer being controlled, the edge logic, and its shortcut translation.
-    let mut ctl: Option<(String, Controller, ShortcutMapper)> = None;
+    let mut cur: Option<Driving> = None;
     for cmd in rx {
         let Some(inner) = weak.upgrade() else { return };
         match cmd {
             Cmd::Reconfigure => {
-                let want = configured(&inner).filter(|(p, _)| inner.session(p).is_some());
-                let busy = ctl.as_ref().map(|(_, c, _)| c.is_remote()).unwrap_or(false);
-                if busy {
+                if cur.as_ref().map(|d| d.ctl.is_remote()).unwrap_or(false) {
                     continue;
                 }
-                ctl = want.map(|(p, e)| {
-                    let map = ShortcutMapper::new(inner.shortcut_map(&p));
-                    (p, Controller::new(e, desktop(&inner)), map)
+                cur = configured(&inner).map(|(peer, theirs, offset)| Driving {
+                    shortcuts: ShortcutMapper::new(inner.shortcut_map(&peer)),
+                    ctl: Controller::new(local_screens(&inner), theirs),
+                    peer,
+                    offset,
                 });
-                if ctl.is_some() && hook.is_none() {
+                if cur.is_some() && hook.is_none() {
                     match tether_kvm::start_hook() {
                         Ok((h, hrx)) => {
                             // Relay hook events into this thread's command queue.
@@ -129,37 +164,34 @@ fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
                         }
                         Err(e) => {
                             inner.emit(AgentEvent::Error { message: format!("shared keyboard/mouse: {e}") });
-                            ctl = None;
+                            cur = None;
                         }
                     }
                 }
             }
             Cmd::Hook(ev) => {
-                let Some((peer, c, m)) = ctl.as_mut() else { continue };
-                let actions = c.on_hook(ev);
-                execute(&inner, hook.as_ref(), peer, m, actions);
+                let Some(d) = cur.as_mut() else { continue };
+                let actions = d.ctl.on_hook(ev);
+                execute(&inner, hook.as_ref(), d, actions);
             }
-            Cmd::PeerLeave { peer, pos } => {
-                if let Some((p, c, m)) = ctl.as_mut() {
-                    if *p == peer {
-                        let actions = c.on_peer_leave(pos);
-                        execute(&inner, hook.as_ref(), p, m, actions);
-                    }
+            Cmd::PeerLeave { peer, x, y } => {
+                if let Some(d) = cur.as_mut().filter(|d| d.peer == peer) {
+                    let actions = d.ctl.on_peer_leave(x + d.offset.0, y + d.offset.1);
+                    execute(&inner, hook.as_ref(), d, actions);
                 }
             }
             Cmd::PeerGone(peer) => {
-                if let Some((p, c, m)) = ctl.as_mut() {
-                    if *p == peer && c.is_remote() {
-                        let actions = c.on_peer_leave(0.5);
-                        execute(&inner, hook.as_ref(), p, m, actions);
-                    }
+                if let Some(d) = cur.as_mut().filter(|d| d.peer == peer) {
+                    let actions = d.ctl.on_peer_gone();
+                    execute(&inner, hook.as_ref(), d, actions);
                 }
             }
         }
     }
 }
 
-fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, peer: &str, shortcuts: &mut ShortcutMapper, actions: Vec<Action>) {
+fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, d: &mut Driving, actions: Vec<Action>) {
+    let peer = d.peer.as_str();
     let s = inner.session(peer);
     for a in actions {
         match a {
@@ -169,19 +201,22 @@ fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, peer: &str, shor
                 }
                 if !g {
                     // Control came back: nothing typed there stays held.
-                    shortcuts.map(InputEvent::ReleaseAll);
+                    d.shortcuts.map(InputEvent::ReleaseAll);
                 }
                 *inner.kvm.active.lock().unwrap() = g.then(|| peer.to_string());
                 inner.emit(AgentEvent::Kvm { peer_id: peer.to_string(), active: g });
             }
-            Action::Enter { edge, pos } => {
+            Action::Enter { x, y } => {
                 if let Some(s) = &s {
-                    let _ = s.send(Control::KvmEnter { edge, pos });
+                    // Everything in the peer's own coordinates.
+                    let (ox, oy) = d.offset;
+                    let home = d.ctl.local.iter().map(|r| r.offset(-ox, -oy).into()).collect();
+                    let _ = s.send(Control::KvmEnter { x: x - ox, y: y - oy, home });
                 }
             }
             Action::Forward(ev) => {
                 if let Some(s) = &s {
-                    for ev in shortcuts.map(ev) {
+                    for ev in d.shortcuts.map(ev) {
                         s.send_input(ev);
                     }
                 }
@@ -189,7 +224,7 @@ fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, peer: &str, shor
             Action::Warp(x, y) => tether_input::warp_cursor(x, y),
             Action::Leave => {
                 if let Some(s) = &s {
-                    let _ = s.send(Control::KvmLeave { pos: 0.5 });
+                    let _ = s.send(Control::KvmLeave { x: 0.0, y: 0.0 });
                 }
             }
         }
@@ -198,10 +233,9 @@ fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, peer: &str, shor
 
 // ----------------------------------------------------------- receiving side
 
-pub fn on_enter(inner: &Arc<Inner>, s: &Arc<PeerSession>, edge: Edge, pos: f32) {
-    let d = desktop(inner);
-    let mut r = Receiver::new(d);
-    let (x, y) = r.on_enter(edge, pos);
+pub fn on_enter(inner: &Arc<Inner>, s: &Arc<PeerSession>, x: f64, y: f64, home: Vec<Frame>) {
+    let mut r = Receiver::new(local_screens(inner));
+    let (x, y) = r.on_enter(x, y, home.into_iter().map(Rect::from).collect());
     *inner.kvm.receiving.lock().unwrap() = Some((s.peer_id.clone(), r));
     s.kvm_in.store(true, Ordering::SeqCst);
     tether_input::warp_cursor(x, y);
@@ -209,7 +243,7 @@ pub fn on_enter(inner: &Arc<Inner>, s: &Arc<PeerSession>, edge: Edge, pos: f32) 
 }
 
 pub fn on_input(inner: &Arc<Inner>, s: &Arc<PeerSession>, ev: InputEvent) {
-    let target = Some(as_geometry(desktop(inner)));
+    let target = Rect::union(&local_screens(inner)).map(as_geometry);
     let after: Option<Box<dyn FnOnce() + Send>> = match ev {
         InputEvent::MouseDelta { dx, dy } => {
             let receiving = inner.kvm.receiving.clone();
@@ -219,12 +253,12 @@ pub fn on_input(inner: &Arc<Inner>, s: &Arc<PeerSession>, ev: InputEvent) {
                 let Some((x, y)) = tether_input::cursor_position() else { return };
                 let mut r = receiving.lock().unwrap();
                 let Some((_, rec)) = r.as_mut() else { return };
-                if let Some(pos) = rec.after_move(x, y, dx, dy) {
+                if let Some((x, y)) = rec.after_move(x, y, dx, dy) {
                     *r = None;
                     drop(r);
                     if let (Some(s), Some(inner)) = (weak_s.upgrade(), weak_i.upgrade()) {
                         s.kvm_in.store(false, Ordering::SeqCst);
-                        let _ = s.send(Control::KvmLeave { pos });
+                        let _ = s.send(Control::KvmLeave { x, y });
                         inner.features.inject(InjectMsg { ev: InputEvent::ReleaseAll, target: None, after: None });
                         inner.emit(AgentEvent::Kvm { peer_id: s.peer_id.clone(), active: false });
                     }

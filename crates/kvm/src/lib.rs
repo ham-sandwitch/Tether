@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
-pub use logic::{Action, Controller, HookEvent, Receiver, Rect};
+pub use logic::{beside, nearest_point, Action, Controller, HookEvent, Receiver, Rect};
 
 /// Controls a running global input hook.
 pub struct InputHook {

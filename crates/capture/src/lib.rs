@@ -75,7 +75,7 @@ impl ScreenSource for TestPattern {
         DisplayGeometry { x: 0, y: 0, width: self.w, height: self.h }
     }
     fn info(&self) -> DisplayInfo {
-        DisplayInfo { id: 0, name: "Test pattern".into(), width: self.w, height: self.h, primary: true }
+        DisplayInfo { id: 0, name: "Test pattern".into(), width: self.w, height: self.h, primary: true, frame: tether_proto::Frame { x: 0, y: 0, w: self.w, h: self.h } }
     }
 }
 
@@ -116,6 +116,7 @@ mod imp {
             width: (geo.width as f64 * scale).round() as u32,
             height: (geo.height as f64 * scale).round() as u32,
             primary: m.is_primary().unwrap_or(false),
+            frame: tether_proto::Frame { x: geo.x, y: geo.y, w: geo.width, h: geo.height },
         };
         Ok((info, geo))
     }

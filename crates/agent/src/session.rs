@@ -12,7 +12,7 @@ use tether_net::identity::device_id_from_fingerprint;
 use tether_net::transport::{open_bi, open_uni, read_kind};
 use tether_net::{tls, Connector, LanConnector, PairedPeer, Permissions};
 use tether_proto::{
-    read_frame, write_frame, ClipboardItem, Control, DeviceInfo, InputEvent, StreamKind, VideoChunk, PROTOCOL_VERSION,
+    read_frame, write_frame, ClipboardItem, Control, DeviceInfo, DisplayInfo, InputEvent, StreamKind, VideoChunk, PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
 
@@ -33,11 +33,17 @@ pub struct PeerSession {
     pub speed_busy: AtomicBool,
     /// Sub-pixel pointer motion left over after applying pointer speed.
     pointer_residual: Mutex<(f32, f32)>,
+    /// The peer's screens, as it described them when connecting.
+    displays: Mutex<Vec<DisplayInfo>>,
 }
 
 impl PeerSession {
     pub fn send(&self, m: Control) -> Result<()> {
         self.control_tx.send(m).map_err(|_| anyhow!("connection closed"))
+    }
+
+    pub fn displays(&self) -> Vec<DisplayInfo> {
+        self.displays.lock().unwrap().clone()
     }
 
     pub fn send_input(&self, ev: InputEvent) {
@@ -261,6 +267,7 @@ fn register(
         kvm_in: AtomicBool::new(false),
         speed_busy: AtomicBool::new(false),
         pointer_residual: Mutex::new((0.0, 0.0)),
+        displays: Mutex::new(device.displays.clone()),
     });
     {
         let mut sessions = inner.sessions.lock().unwrap();
@@ -388,12 +395,21 @@ fn handle_control(inner: &Arc<Inner>, s: &Arc<PeerSession>, m: Control) {
         Control::RemoteEnd { session } => remote::on_remote_end(inner, s, session),
         Control::KeyframeRequest { .. } => remote::on_keyframe_request(s),
         Control::RemoteStats { lost_frames, .. } => remote::on_stats(s, lost_frames),
-        Control::KvmEnter { edge, pos } => {
+        Control::KvmEnter { x, y, home } => {
             if perms.kvm {
-                crate::kvm::on_enter(inner, s, edge, pos);
+                crate::kvm::on_enter(inner, s, x, y, home);
             }
         }
-        Control::KvmLeave { pos } => crate::kvm::on_peer_leave(inner, &s.peer_id, pos),
+        Control::KvmLeave { x, y } => crate::kvm::on_peer_leave(inner, &s.peer_id, x, y),
+        Control::Layout { dx, dy } => {
+            // Keep both computers' arrangement the same, mirrored.
+            let layout = tether_net::Layout { dx: -dx, dy: -dy };
+            let changed = inner.store.lock().unwrap().update(&s.peer_id, |p| p.permissions.layout = Some(layout)).unwrap_or(false);
+            if changed {
+                crate::kvm::refresh(inner);
+                inner.emit(AgentEvent::PeersChanged);
+            }
+        }
         Control::Error(msg) => inner.emit(AgentEvent::Error { message: format!("{}: {msg}", s.name()) }),
     }
 }

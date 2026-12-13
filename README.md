@@ -6,7 +6,8 @@ Tether links your Windows and Mac computers on the same network:
 - **Notification sync.** Notifications on one computer appear on the other.
 - **Clipboard sync.** Copy on one computer, paste on the other (text and images).
 - **File transfer.** Drop files on a device to send them. Interrupted transfers resume, and every file is checked with SHA-256 when it arrives.
-- **Shared keyboard and mouse.** Move the pointer past a screen edge to control the other computer with this keyboard and mouse, like a software KVM switch.
+- **Shared keyboard and mouse.** Arrange both computers' screens the way they sit on your desk, then move the pointer across to control the other computer with this keyboard and mouse, like a software KVM switch.
+- **Natural shortcuts.** Ctrl+C on a PC keyboard becomes ⌘C on the Mac (and back), along with word jumps, Home/End, Alt+Tab and Alt+F4. Scroll direction and pointer speed can be set per device.
 - **Wake-on-LAN and power actions.** Wake, lock, sleep, restart or shut down the other computer.
 
 Each feature can be turned on or off separately for each paired device. Remote control asks first by default. To skip the question for a device you trust, tick **Always allow … without asking** in the request, or set **May view & control this computer** to **Always allow** on its card.
@@ -105,7 +106,7 @@ Devices find each other with mDNS (`_tether._udp`) and, because routers and OS m
 - **H.264 encoding is software-only.** Tether uses OpenH264 for now. It is fine for 1080p at 30 fps on a modern CPU. Hardware encoders (Media Foundation, VideoToolbox) can plug in behind the `VideoEncoder` trait.
 - **H.264 patent licensing.** OpenH264 is compiled from source here, and Cisco's royalty-free H.264 patent coverage only applies to Cisco's own prebuilt binaries. Check this before distributing builds publicly. Alternatives are loading Cisco's binary at runtime (the `openh264` crate's `libloading` feature) or using the OS hardware encoders.
 - **Reserved shortcuts stay local.** While viewing, shortcuts the local OS reserves (Cmd+Tab, the Windows key, Ctrl+Alt+Del) act on the local computer. On Windows, the UAC secure desktop cannot be controlled remotely.
-- **Shared keyboard and mouse.** Only one linked device at a time. The return hotkey is Ctrl+Alt+Esc. Multiple displays are treated as one bounding rectangle.
+- **Shared keyboard and mouse.** Only one linked device at a time. The return hotkey is Ctrl+Alt+Esc. The pointer crosses only where the arranged screens touch, as between monitors of one computer. Screen sizes are in each system's own pointer units, so a Mac's screen can look smaller than it is next to a high-resolution PC monitor.
 - **No audio, and no clipboard file copying.** Remote desktop has no audio. Use file transfer for copying files.
 - **LAN only.** There is no internet relay yet (see "Internet access later" above).
 - **No Apple or Microsoft signature.** The Mac app is signed with Tether's own certificate (see above), not an Apple Developer ID, so Gatekeeper needs right-click › Open the first time. Windows SmartScreen also shows a warning. Removing those warnings needs an Apple Developer ID (and notarization) and a Windows code-signing certificate.

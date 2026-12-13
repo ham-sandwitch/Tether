@@ -10,5 +10,5 @@ pub mod transport;
 
 pub use discovery::{local_ipv4s, Discovery, DiscoveryConfig, DiscoveryEvent, DiscoveredPeer, BEACON_PORT};
 pub use identity::Identity;
-pub use store::{LinkStats, PairedPeer, PeerStore, Permissions, RemotePolicy, Shortcuts};
+pub use store::{LinkStats, PairedPeer, PeerStore, Permissions, RemotePolicy, Layout, Shortcuts};
 pub use transport::{Connector, LanConnector, Node};

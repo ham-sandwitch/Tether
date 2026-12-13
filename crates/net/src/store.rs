@@ -24,6 +24,14 @@ pub enum Shortcuts {
     AsIs,
 }
 
+/// The offset to add to the peer's pointer coordinates to place its screens
+/// among this computer's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Layout {
+    pub dx: i32,
+    pub dy: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Permissions {
@@ -41,8 +49,11 @@ pub struct Permissions {
     /// When the peer's mouse moves the pointer here (shared keyboard and
     /// mouse): speed in percent.
     pub pointer_speed: u32,
-    /// Which edge of this machine's screens the peer sits beyond (KVM).
+    /// Older setting: which edge of this machine's screens the peer sits
+    /// beyond. Used until screens are arranged (`layout`).
     pub kvm_edge: Option<Edge>,
+    /// Where the peer's screens sit in this computer's pointer coordinates.
+    pub layout: Option<Layout>,
     /// When viewing *this peer's* screen: the most video bitrate to ask for,
     /// in kbit/s. 0 means automatic, from the last speed test.
     pub view_quality_kbps: u32,
@@ -61,6 +72,7 @@ impl Default for Permissions {
             invert_scroll: false,
             pointer_speed: 100,
             kvm_edge: None,
+            layout: None,
             view_quality_kbps: 0,
         }
     }

@@ -143,6 +143,19 @@
     </form>
   </dialog>
 
+  <dialog id="dlg-arrange" class="wide">
+    <h3>Arrange screens</h3>
+    <p class="small muted" id="arrange-help"></p>
+    <div id="arrange-area" class="arrange-area"></div>
+    <p class="small muted">The pointer moves across wherever the screens touch. Press Ctrl+Alt+Esc to bring it back at any time.</p>
+    <div class="row end">
+      <button type="button" id="arrange-off" class="ghost">Stop sharing</button>
+      <span class="grow"></span>
+      <button type="button" id="arrange-cancel">Cancel</button>
+      <button type="button" class="primary" id="arrange-save">Share keyboard &amp; mouse</button>
+    </div>
+  </dialog>
+
   <div id="toast" class="toast hidden"></div>
   <script src="app.js"></script>
 </body>

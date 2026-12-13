@@ -126,6 +126,19 @@ dialog {
   border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: min(420px, 92vw);
   background: var(--panel); color: var(--text);
 }
+dialog.wide { width: min(560px, 94vw); }
+.arrange-area {
+  position: relative; height: 280px; margin: 12px 0; border-radius: 10px;
+  background: var(--bg); border: 1px solid var(--line); overflow: hidden; touch-action: none;
+}
+.screen {
+  position: absolute; box-sizing: border-box; border-radius: 4px; padding: 4px 6px;
+  font-size: 11px; line-height: 1.25; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  border: 2px solid var(--line); background: var(--panel); color: var(--muted);
+}
+.screen.theirs { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--panel)); color: var(--text); cursor: grab; }
+.arrange-area.dragging .screen.theirs { cursor: grabbing; opacity: .85; }
+.grow { flex: 1; }
 dialog::backdrop { background: rgba(0, 0, 0, .35); }
 dialog input { width: 100%; margin-bottom: 8px; }
 dialog label.check input { width: auto; margin: 0; flex: none; }

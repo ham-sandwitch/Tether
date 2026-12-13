@@ -11,7 +11,7 @@ pub mod input;
 pub use input::{InputEvent, Key, MouseButton, ShortcutMap, ShortcutMapper};
 
 /// Bumped on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// mDNS service type advertised by every device.
 pub const SERVICE_TYPE: &str = "_tether._udp.local.";
 /// ALPN used on the QUIC connection.
@@ -129,6 +129,18 @@ pub struct DisplayInfo {
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// Where the display sits in the pointer's coordinates (macOS points,
+    /// Windows pixels), used to arrange screens for keyboard & mouse sharing.
+    pub frame: Frame,
+}
+
+/// A rectangle in a computer's pointer coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Frame {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,10 +199,16 @@ pub enum Control {
     RemoteStats { session: u32, lost_frames: u32, rtt_ms: u32 },
 
     // Shared keyboard/mouse (KVM)
-    /// Cursor crossed onto the receiver. `pos` is 0..1 along the entry edge.
-    KvmEnter { edge: Edge, pos: f32 },
-    /// Receiver hands control back (cursor left via the opposite edge or hotkey).
-    KvmLeave { pos: f32 },
+    /// The pointer crossed onto the receiver at (`x`, `y`). Positions are in
+    /// the receiver's pointer coordinates; `home` is where the sender's
+    /// screens sit in them, so the receiver knows where to hand back.
+    KvmEnter { x: f64, y: f64, home: Vec<Frame> },
+    /// Control goes back: the pointer left the receiver at (`x`, `y`) in the
+    /// receiver's coordinates, or the sender pressed the return hotkey.
+    KvmLeave { x: f64, y: f64 },
+    /// The user arranged screens: the receiver's screens sit at (`dx`, `dy`)
+    /// in the sender's coordinates. The receiver stores the mirror image.
+    Layout { dx: i32, dy: i32 },
 
     /// Error the peer should show to the user.
     Error(String),
@@ -381,7 +399,8 @@ mod tests {
                 icon_png: None,
                 timestamp_ms: 1,
             }),
-            Control::KvmEnter { edge: Edge::Left, pos: 0.5 },
+            Control::KvmEnter { x: 3.0, y: 540.0, home: vec![Frame { x: -1920, y: 0, w: 1920, h: 1080 }] },
+            Control::Layout { dx: 1920, dy: -100 },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
