@@ -133,6 +133,50 @@ pub enum HookEvent {
 
 /// Pressing these together takes control back from the other machine.
 pub const RETURN_HOTKEY: [Key; 3] = [Key::ControlLeft, Key::AltLeft, Key::Escape];
+/// Ctrl+Alt+F1 also comes home, as in Mouse Without Borders.
+pub const HOME_HOTKEY: [Key; 3] = [Key::ControlLeft, Key::AltLeft, Key::F1];
+/// Ctrl+Alt+F2 jumps to the other computer without moving to the edge.
+pub const SWITCH_HOTKEY: [Key; 3] = [Key::ControlLeft, Key::AltLeft, Key::F2];
+/// Ctrl+Alt+L locks the pointer to this computer, or unlocks it.
+pub const LOCK_HOTKEY: [Key; 3] = [Key::ControlLeft, Key::AltLeft, Key::KeyL];
+
+/// How far from a screen corner a crossing is ignored, with `block_corners`.
+pub const CORNER: f64 = 24.0;
+
+/// A key that must be held for the pointer to cross.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CrossModifier {
+    #[default]
+    None,
+    Shift,
+    Ctrl,
+}
+
+/// When the pointer may cross to the other computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CrossRules {
+    pub modifier: CrossModifier,
+    /// Ignore the last [`CORNER`] pixels of an edge, so flicking the pointer
+    /// into a corner (hot corners, the Start button) doesn't cross.
+    pub block_corners: bool,
+}
+
+/// Either side of a key (left or right) counts.
+fn same_key(a: Key, b: Key) -> bool {
+    let side = |k: Key| match k {
+        Key::ControlRight => Key::ControlLeft,
+        Key::AltRight => Key::AltLeft,
+        Key::ShiftRight => Key::ShiftLeft,
+        Key::MetaRight => Key::MetaLeft,
+        k => k,
+    };
+    side(a) == side(b)
+}
+
+fn chord(held: &[Key], keys: &[Key]) -> bool {
+    keys.iter().all(|k| held.iter().any(|h| same_key(*h, *k)))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -147,6 +191,8 @@ pub enum Action {
     Warp(f64, f64),
     /// Control came back without the peer asking (hotkey); tell it.
     Leave,
+    /// The pointer was locked to this computer (true) or unlocked.
+    Locked(bool),
     /// Something is being dragged against the edge at (x, y) while a button
     /// is held (no crossing then). `vertical` says the edge runs up and down.
     /// Files dropped there can go across.
@@ -173,11 +219,85 @@ pub struct Controller {
     /// A drag is against the edge: where the pointer is, and where it would
     /// land on the other computer.
     edge_drag: Option<((f64, f64), (f64, f64))>,
+    /// Keys held here while not driving the other computer.
+    local_held: Vec<Key>,
+    /// Where the pointer last was here.
+    pos: (f64, f64),
+    /// Locked to this computer by the hotkey.
+    locked: bool,
+    /// A full-screen app is in front (no crossing).
+    fullscreen: bool,
+    pub rules: CrossRules,
 }
 
 impl Controller {
     pub fn new(local: Vec<Rect>, peer: Vec<Rect>) -> Self {
-        Self { local, peer, remote: false, held: Vec::new(), armed: true, left_at: (0.0, 0.0), buttons: Vec::new(), edge_drag: None }
+        Self {
+            local,
+            peer,
+            remote: false,
+            held: Vec::new(),
+            armed: true,
+            left_at: (0.0, 0.0),
+            buttons: Vec::new(),
+            edge_drag: None,
+            local_held: Vec::new(),
+            pos: (0.0, 0.0),
+            locked: false,
+            fullscreen: false,
+            rules: CrossRules::default(),
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+    }
+
+    /// Say whether a full-screen app is in front here; while one is, the
+    /// pointer doesn't cross at the edge (the switch hotkey still works).
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
+    }
+
+    /// Whether the edge may be crossed at (x, y) right now.
+    fn may_cross(&self, x: f64, y: f64) -> bool {
+        if self.locked || self.fullscreen {
+            return false;
+        }
+        let modifier_ok = match self.rules.modifier {
+            CrossModifier::None => true,
+            CrossModifier::Shift => self.local_held.iter().any(|k| same_key(*k, Key::ShiftLeft)),
+            CrossModifier::Ctrl => self.local_held.iter().any(|k| same_key(*k, Key::ControlLeft)),
+        };
+        if !modifier_ok {
+            return false;
+        }
+        if self.rules.block_corners {
+            let near_corner = self.local.iter().any(|r| {
+                let near_x = (x - r.x).abs() < CORNER || (x - r.right()).abs() < CORNER;
+                let near_y = (y - r.y).abs() < CORNER || (y - r.bottom()).abs() < CORNER;
+                near_x && near_y
+            });
+            if near_corner {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Go to the other computer now, landing in the middle of its first screen.
+    fn jump_across(&mut self) -> Vec<Action> {
+        let Some(target) = self.peer.first().copied() else { return vec![] };
+        self.remote = true;
+        self.armed = false;
+        self.held.clear();
+        self.edge_drag = None;
+        self.left_at = nearest_point(&self.local, self.pos.0, self.pos.1, INSET);
+        vec![Action::Grab(true), Action::Enter { x: target.x + target.w / 2.0, y: target.y + target.h / 2.0 }]
     }
 
     pub fn is_remote(&self) -> bool {
@@ -186,7 +306,30 @@ impl Controller {
 
     pub fn on_hook(&mut self, ev: HookEvent) -> Vec<Action> {
         if !self.remote {
+            if let HookEvent::Move { x, y, .. } = ev {
+                self.pos = (x, y);
+            }
             match ev {
+                HookEvent::Input(InputEvent::Key { key, down }) => {
+                    if !down {
+                        self.local_held.retain(|k| *k != key);
+                        return vec![];
+                    }
+                    if !self.local_held.contains(&key) {
+                        self.local_held.push(key);
+                    }
+                    if chord(&self.local_held, &LOCK_HOTKEY) {
+                        self.locked = !self.locked;
+                        return vec![Action::Locked(self.locked)];
+                    }
+                    if chord(&self.local_held, &SWITCH_HOTKEY) {
+                        // The chord's keys go up over there; nothing stays held.
+                        self.local_held.clear();
+                        let mut out = self.jump_across();
+                        out.push(Action::Forward(InputEvent::ReleaseAll));
+                        return out;
+                    }
+                }
                 HookEvent::Input(InputEvent::Button { button, down }) => {
                     self.buttons.retain(|b| *b != button);
                     if down {
@@ -194,6 +337,10 @@ impl Controller {
                     } else if self.buttons.is_empty() && self.edge_drag.take().is_some() {
                         return vec![Action::EdgeDragEnd];
                     }
+                }
+                // Held back here: locked, full screen, no modifier, a corner.
+                HookEvent::Move { x, y, .. } if self.buttons.is_empty() && !self.may_cross(x, y) => {
+                    self.armed = true;
                 }
                 HookEvent::Move { x, y, dx, dy } => match crossing(&self.local, &self.peer, x, y, dx, dy) {
                     None => {
@@ -236,7 +383,7 @@ impl Controller {
                     if !self.held.contains(&key) {
                         self.held.push(key);
                     }
-                    if RETURN_HOTKEY.iter().all(|k| self.held.contains(k)) {
+                    if chord(&self.held, &RETURN_HOTKEY) || chord(&self.held, &HOME_HOTKEY) {
                         let mut out = vec![Action::Forward(InputEvent::ReleaseAll), Action::Leave];
                         out.extend(self.come_back(self.left_at));
                         return out;
@@ -285,6 +432,7 @@ impl Controller {
 
     fn come_back(&mut self, (x, y): (f64, f64)) -> Vec<Action> {
         self.remote = false;
+        self.local_held.clear();
         self.held.clear();
         self.buttons.clear();
         vec![Action::Grab(false), Action::Warp(x, y)]
@@ -524,5 +672,75 @@ mod tests {
         let mut c = Controller::new(vec![screen()], vec![r(1920.0, 0.0, 1512.0, 982.0)]);
         c.on_hook(HookEvent::Input(InputEvent::Button { button: tether_proto::MouseButton::Right, down: true }));
         assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).is_empty());
+    }
+
+    fn key(k: Key, down: bool) -> HookEvent {
+        HookEvent::Input(InputEvent::Key { key: k, down })
+    }
+
+    fn two_screens() -> Controller {
+        Controller::new(vec![screen()], vec![r(1920.0, 0.0, 1920.0, 1080.0)])
+    }
+
+    #[test]
+    fn lock_hotkey_keeps_the_pointer_here() {
+        let mut c = two_screens();
+        for k in LOCK_HOTKEY {
+            let a = c.on_hook(key(k, true));
+            if k == Key::KeyL {
+                assert_eq!(a, vec![Action::Locked(true)]);
+            }
+        }
+        for k in LOCK_HOTKEY {
+            c.on_hook(key(k, false));
+        }
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).is_empty());
+        assert!(!c.is_remote());
+        // Unlocking lets it cross again.
+        for k in LOCK_HOTKEY {
+            c.on_hook(key(k, true));
+        }
+        assert!(!c.is_locked());
+        for k in LOCK_HOTKEY {
+            c.on_hook(key(k, false));
+        }
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).contains(&Action::Grab(true)));
+    }
+
+    #[test]
+    fn switch_hotkey_jumps_to_the_middle_and_f1_comes_home() {
+        let mut c = two_screens();
+        c.on_hook(mv(300.0, 400.0));
+        let mut out = vec![];
+        for k in SWITCH_HOTKEY {
+            out = c.on_hook(key(k, true));
+        }
+        assert!(c.is_remote());
+        assert!(out.contains(&Action::Enter { x: 2880.0, y: 540.0 }));
+        let mut back = vec![];
+        for k in HOME_HOTKEY {
+            back = c.on_hook(key(k, true));
+        }
+        assert!(!c.is_remote());
+        assert!(back.contains(&Action::Leave));
+        assert!(back.contains(&Action::Warp(300.0, 400.0)));
+    }
+
+    #[test]
+    fn modifier_full_screen_and_corners_hold_the_pointer_back() {
+        let mut c = two_screens();
+        c.rules.modifier = CrossModifier::Shift;
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).is_empty());
+        c.on_hook(key(Key::ShiftRight, true));
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).contains(&Action::Grab(true)));
+
+        let mut c = two_screens();
+        c.set_fullscreen(true);
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).is_empty());
+        c.set_fullscreen(false);
+
+        c.rules.block_corners = true;
+        assert!(c.on_hook(push(1919.0, 5.0, 5.0, 0.0)).is_empty());
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).contains(&Action::Grab(true)));
     }
 }

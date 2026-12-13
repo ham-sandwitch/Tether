@@ -436,6 +436,8 @@ fn host_loop(
     max_kbps: u32,
 ) -> Result<()> {
     let (mut source, frame) = open_screen(inner, display, fps)?;
+    // The screen stays on while someone is looking at it.
+    let _awake = inner.settings.lock().unwrap().keep_awake.then(|| tether_system::keep_awake("Tether: screen is being shared")).flatten();
     let (w, h) = fit_size(frame.width, frame.height, max_w, max_h);
     // The viewer's limit (from its quality setting or speed test), else a
     // generous default for the resolution. Start at half and climb.

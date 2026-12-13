@@ -21,6 +21,19 @@ pub struct Settings {
     /// Files dragged to a screen edge go to the other computer (shared
     /// keyboard & mouse).
     pub drag_files: bool,
+    /// Shared keyboard & mouse: a key that must be held to cross the edge.
+    pub kvm_cross_modifier: tether_kvm::CrossModifier,
+    /// Shared keyboard & mouse: the last few pixels by each corner don't cross.
+    pub kvm_block_corners: bool,
+    /// Shared keyboard & mouse: no crossing while a full-screen app is in front.
+    pub kvm_fullscreen_guard: bool,
+    /// Keep this computer's screen on while another computer views or
+    /// controls it.
+    pub keep_awake: bool,
+    /// Run when another computer's keyboard and mouse take over this one.
+    pub on_kvm_enter: String,
+    /// Run when they go back.
+    pub on_kvm_leave: String,
 }
 
 fn default_name() -> String {
@@ -44,7 +57,20 @@ impl Default for Settings {
         let download_dir = directories::UserDirs::new()
             .and_then(|u| u.download_dir().map(|d| d.join("Tether")))
             .unwrap_or_else(|| std::env::temp_dir().join("Tether"));
-        Self { device_name: default_name(), download_dir, muted_apps: Vec::new(), remote_fps: 30, clipboard_files_max_mb: 500, drag_files: true }
+        Self {
+            device_name: default_name(),
+            download_dir,
+            muted_apps: Vec::new(),
+            remote_fps: 30,
+            clipboard_files_max_mb: 500,
+            drag_files: true,
+            kvm_cross_modifier: Default::default(),
+            kvm_block_corners: false,
+            kvm_fullscreen_guard: true,
+            keep_awake: true,
+            on_kvm_enter: String::new(),
+            on_kvm_leave: String::new(),
+        }
     }
 }
 

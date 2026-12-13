@@ -1,4 +1,8 @@
-//! Wake-on-LAN and power actions (lock, sleep, restart, shut down).
+//! Wake-on-LAN and power actions (lock, sleep, restart, shut down), keeping
+//! the display awake, and running the user's hook commands.
+
+mod awake;
+pub use awake::{keep_awake, run_hook_command, AwakeGuard};
 
 use anyhow::{bail, Result};
 use tether_proto::SystemAction;

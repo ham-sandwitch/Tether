@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
-pub use logic::{beside, nearest_point, Action, Controller, HookEvent, Receiver, Rect};
+pub use logic::{beside, nearest_point, Action, Controller, CrossModifier, CrossRules, HookEvent, Receiver, Rect};
 
 /// Controls a running global input hook.
 pub struct InputHook {
@@ -35,6 +35,12 @@ pub fn start_hook() -> Result<(InputHook, mpsc::Receiver<HookEvent>)> {
     let (tx, rx) = mpsc::channel();
     imp::start(grab.clone(), tx)?;
     Ok((InputHook { grab }, rx))
+}
+
+/// Whether a full-screen app (a game, a video, a slideshow) is in front,
+/// so the pointer shouldn't slip across at the edge.
+pub fn fullscreen_app_in_front() -> bool {
+    imp::fullscreen_app_in_front()
 }
 
 /// The bounding box of all displays.
@@ -133,8 +139,11 @@ mod imp {
 
     unsafe extern "system" fn kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let s = SHARED.get().unwrap();
-        if code == HC_ACTION as i32 && s.grab.load(Ordering::SeqCst) {
+        if code == HC_ACTION as i32 {
             let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+            // Not grabbing, keys are only watched for Tether's own hotkeys
+            // (lock, switch) and still reach the app in front.
+            let grab = s.grab.load(Ordering::SeqCst);
             if info.dwExtraInfo != INJECTED_MARKER {
                 let ext = info.flags.0 & LLKHF_EXTENDED.0 != 0;
                 let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -144,10 +153,41 @@ mod imp {
                 if let Some(key) = key {
                     send(HookEvent::Input(InputEvent::Key { key, down }));
                 }
-                return LRESULT(1);
+                if grab {
+                    return LRESULT(1);
+                }
             }
         }
         CallNextHookEx(None, code, wp, lp)
+    }
+
+    /// Whether the window in front covers its whole monitor (a game, a
+    /// video, a presentation), not counting the desktop itself.
+    pub fn fullscreen_app_in_front() -> bool {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        unsafe {
+            let w = GetForegroundWindow();
+            if w.is_invalid() || w == GetShellWindow() || w == GetDesktopWindow() {
+                return false;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(w, &mut class) as usize;
+            let class = String::from_utf16_lossy(&class[..n]);
+            if class == "WorkerW" || class == "Progman" {
+                return false;
+            }
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(w, &mut r).is_err() {
+                return false;
+            }
+            let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(m, &mut mi).as_bool() {
+                return false;
+            }
+            let b = mi.rcMonitor;
+            r.left <= b.left && r.top <= b.top && r.right >= b.right && r.bottom >= b.bottom
+        }
     }
 
     pub fn start(grab: Arc<AtomicBool>, tx: mpsc::Sender<HookEvent>) -> Result<()> {
@@ -191,6 +231,71 @@ mod imp {
     }
 
     static TAP: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Whether the frontmost normal window covers a whole display: a
+    /// full-screen app (zoomed windows leave the menu bar showing).
+    pub fn fullscreen_app_in_front() -> bool {
+        use std::ffi::c_void;
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        struct CGRect {
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            static kCGWindowLayer: *const c_void;
+            static kCGWindowBounds: *const c_void;
+            fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const c_void;
+            fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
+            fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+            fn CGDisplayBounds(display: u32) -> CGRect;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFArrayGetCount(a: *const c_void) -> isize;
+            fn CFArrayGetValueAtIndex(a: *const c_void, i: isize) -> *const c_void;
+            fn CFDictionaryGetValue(d: *const c_void, k: *const c_void) -> *const c_void;
+            fn CFNumberGetValue(n: *const c_void, kind: isize, out: *mut c_void) -> bool;
+            fn CFRelease(r: *const c_void);
+        }
+        const ON_SCREEN_ONLY: u32 = 1 << 0;
+        const EXCLUDE_DESKTOP: u32 = 1 << 4;
+        // SAFETY: read-only CoreGraphics / CoreFoundation queries; the
+        // copied list is released before returning.
+        unsafe {
+            let mut ids = [0u32; 16];
+            let mut n = 0u32;
+            if CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) != 0 {
+                return false;
+            }
+            let screens: Vec<CGRect> = ids[..n as usize].iter().map(|&d| CGDisplayBounds(d)).collect();
+            let list = CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0);
+            if list.is_null() {
+                return false;
+            }
+            let mut full = false;
+            for i in 0..CFArrayGetCount(list) {
+                let w = CFArrayGetValueAtIndex(list, i);
+                let mut layer = 0i32;
+                let l = CFDictionaryGetValue(w, kCGWindowLayer);
+                if l.is_null() || !CFNumberGetValue(l, 3, (&mut layer as *mut i32).cast()) || layer != 0 {
+                    continue;
+                }
+                let mut r = CGRect::default();
+                let b = CFDictionaryGetValue(w, kCGWindowBounds);
+                if !b.is_null() && CGRectMakeWithDictionaryRepresentation(b, &mut r) {
+                    full = screens.iter().any(|s| r.x <= s.x && r.y <= s.y && r.x + r.w >= s.x + s.w && r.y + r.h >= s.y + s.h);
+                }
+                // Only the frontmost normal window counts.
+                break;
+            }
+            CFRelease(list);
+            full
+        }
+    }
 
     pub fn on_grab_changed(grab: bool) {
         // Freeze the visible pointer while its motion goes to the peer.
@@ -279,10 +384,10 @@ mod imp {
                         return CallbackResult::Keep;
                     }
                     let grabbing = grab.load(Ordering::SeqCst);
+                    // Not grabbing, keys are only watched for Tether's own
+                    // hotkeys and still reach the app in front.
                     if let Some(ev) = translate(ty, e) {
-                        if grabbing || matches!(ev, HookEvent::Move { .. } | HookEvent::Input(InputEvent::Button { .. })) {
-                            let _ = tx.lock().unwrap().send(ev);
-                        }
+                        let _ = tx.lock().unwrap().send(ev);
                     }
                     if grabbing { CallbackResult::Drop } else { CallbackResult::Keep }
                 },
@@ -308,6 +413,10 @@ mod imp {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod imp {
     use super::*;
+
+    pub fn fullscreen_app_in_front() -> bool {
+        false
+    }
 
     pub fn on_grab_changed(_grab: bool) {}
 

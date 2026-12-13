@@ -5896,6 +5896,7 @@ dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",
+ "serde",
  "tether-input",
  "tether-proto",
  "tracing",
@@ -5961,6 +5962,7 @@ dependencies = [
  "tether-proto",
  "tokio",
  "tracing",
+ "windows",
 ]
 
 [[package]]

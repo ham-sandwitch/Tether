@@ -19,6 +19,8 @@ enum Cmd {
     Reconfigure,
     /// Files were dropped on the edge drop spot.
     DropAcross(Vec<std::path::PathBuf>),
+    /// Twice a second while the hook runs: check for a full-screen app.
+    Tick,
 }
 
 #[derive(Default)]
@@ -28,6 +30,8 @@ pub struct KvmState {
     active: Mutex<Option<String>>,
     /// Peer driving us, and the receiver logic.
     receiving: Arc<Mutex<Option<(String, Receiver)>>>,
+    /// Keeps the screen on while another computer drives this one.
+    awake: Arc<Mutex<Option<tether_system::AwakeGuard>>>,
 }
 
 impl KvmState {
@@ -115,8 +119,34 @@ fn stop_receiving(inner: &Inner, peer_id: &str) {
         *r = None;
         drop(r);
         inner.features.inject(InjectMsg { ev: InputEvent::ReleaseAll, target: None, after: None });
-        inner.emit(AgentEvent::Kvm { peer_id: peer_id.to_string(), active: false });
+        receiving_ended(inner, peer_id);
     }
+}
+
+/// Another computer's keyboard and mouse took over this one.
+fn receiving_started(inner: &Inner) {
+    let (awake, cmd) = {
+        let st = inner.settings.lock().unwrap();
+        (st.keep_awake, st.on_kvm_enter.clone())
+    };
+    if awake {
+        *inner.kvm.awake.lock().unwrap() = tether_system::keep_awake("Tether: shared keyboard and mouse");
+    }
+    tether_system::run_hook_command(&cmd);
+}
+
+/// They went back.
+fn receiving_ended(inner: &Inner, peer_id: &str) {
+    *inner.kvm.awake.lock().unwrap() = None;
+    let cmd = inner.settings.lock().unwrap().on_kvm_leave.clone();
+    tether_system::run_hook_command(&cmd);
+    inner.emit(AgentEvent::Kvm { peer_id: peer_id.to_string(), active: false });
+}
+
+/// The crossing rules from Settings.
+fn rules(inner: &Inner) -> (tether_kvm::CrossRules, bool) {
+    let st = inner.settings.lock().unwrap();
+    (tether_kvm::CrossRules { modifier: st.kvm_cross_modifier, block_corners: st.kvm_block_corners }, st.kvm_fullscreen_guard)
 }
 
 pub fn drop_across(inner: &Inner, paths: Vec<std::path::PathBuf>) {
@@ -148,11 +178,13 @@ fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
                 if cur.as_ref().map(|d| d.ctl.is_remote()).unwrap_or(false) {
                     continue;
                 }
-                cur = configured(&inner).map(|(peer, theirs, offset)| Driving {
-                    shortcuts: ShortcutMapper::new(inner.shortcut_map(&peer)),
-                    ctl: Controller::new(local_screens(&inner), theirs),
-                    peer,
-                    offset,
+                let locked = cur.as_ref().is_some_and(|d| d.ctl.is_locked());
+                cur = configured(&inner).map(|(peer, theirs, offset)| {
+                    let mut ctl = Controller::new(local_screens(&inner), theirs);
+                    ctl.rules = rules(&inner).0;
+                    // A lock stays across reconfiguring.
+                    ctl.set_locked(locked);
+                    Driving { shortcuts: ShortcutMapper::new(inner.shortcut_map(&peer)), ctl, peer, offset }
                 });
                 if cur.is_some() && hook.is_none() {
                     match tether_kvm::start_hook() {
@@ -167,12 +199,25 @@ fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
                                     }
                                 }
                             });
+                            let ttx = tx.clone();
+                            std::thread::spawn(move || {
+                                while ttx.send(Cmd::Tick).is_ok() {
+                                    std::thread::sleep(std::time::Duration::from_millis(500));
+                                }
+                            });
                         }
                         Err(e) => {
                             inner.emit(AgentEvent::Error { message: format!("shared keyboard/mouse: {e}") });
                             cur = None;
                         }
                     }
+                }
+            }
+            Cmd::Tick => {
+                let Some(d) = cur.as_mut() else { continue };
+                if !d.ctl.is_remote() {
+                    let guard = rules(&inner).1;
+                    d.ctl.set_fullscreen(guard && tether_kvm::fullscreen_app_in_front());
                 }
             }
             Cmd::Hook(ev) => {
@@ -246,6 +291,7 @@ fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, d: &mut Driving,
                     inner.emit(AgentEvent::DragEdge { show: true, x, y, vertical });
                 }
             }
+            Action::Locked(locked) => inner.emit(AgentEvent::KvmLocked { locked }),
             Action::EdgeDragEnd => inner.emit(AgentEvent::DragEdge { show: false, x: 0.0, y: 0.0, vertical: false }),
             Action::Leave => {
                 if let Some(s) = &s {
@@ -272,6 +318,7 @@ pub fn on_enter(inner: &Arc<Inner>, s: &Arc<PeerSession>, x: f64, y: f64, home: 
     *inner.kvm.receiving.lock().unwrap() = Some((s.peer_id.clone(), r));
     s.kvm_in.store(true, Ordering::SeqCst);
     tether_input::warp_cursor(x, y);
+    receiving_started(inner);
     inner.emit(AgentEvent::Kvm { peer_id: s.peer_id.clone(), active: true });
 }
 
@@ -293,7 +340,7 @@ pub fn on_input(inner: &Arc<Inner>, s: &Arc<PeerSession>, ev: InputEvent) {
                         s.kvm_in.store(false, Ordering::SeqCst);
                         let _ = s.send(Control::KvmLeave { x, y });
                         inner.features.inject(InjectMsg { ev: InputEvent::ReleaseAll, target: None, after: None });
-                        inner.emit(AgentEvent::Kvm { peer_id: s.peer_id.clone(), active: false });
+                        receiving_ended(&inner, &s.peer_id);
                     }
                 }
             }))

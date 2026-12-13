@@ -106,6 +106,8 @@ pub enum AgentEvent {
     NotificationsStatus { status: String, detail: Option<String> },
     SystemActionResult { peer_id: String, action: SystemAction, ok: bool, error: Option<String> },
     Kvm { peer_id: String, active: bool },
+    /// The pointer was locked to this computer (Ctrl+Alt+L), or unlocked.
+    KvmLocked { locked: bool },
     /// Files are being dragged against the screen edge at (x, y), in pointer
     /// coordinates: show a spot to drop them on (hide it when `show` is false).
     DragEdge { show: bool, x: f64, y: f64, vertical: bool },
@@ -318,6 +320,8 @@ impl Agent {
         s.save(&self.inner.settings_path)?;
         self.inner.info.lock().unwrap().name = s.device_name.clone();
         *self.inner.settings.lock().unwrap() = s;
+        // Crossing rules come from Settings.
+        kvm::refresh(&self.inner);
         Ok(())
     }
 

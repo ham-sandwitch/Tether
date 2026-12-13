@@ -13,3 +13,6 @@ tracing = "0.1.44"
 
 [dev-dependencies]
 tokio = { version = "1.53.4", features = ["rt", "macros"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Power"] }

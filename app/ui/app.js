@@ -645,6 +645,12 @@ function fillSettings() {
   f.muted_apps.value = s.muted_apps.join("\n");
   f.clipboard_files_max_mb.value = String(s.clipboard_files_max_mb ?? 500);
   f.drag_files.checked = s.drag_files ?? true;
+  f.kvm_cross_modifier.value = s.kvm_cross_modifier ?? "none";
+  f.kvm_block_corners.checked = s.kvm_block_corners ?? false;
+  f.kvm_fullscreen_guard.checked = s.kvm_fullscreen_guard ?? true;
+  f.keep_awake.checked = s.keep_awake ?? true;
+  f.on_kvm_enter.value = s.on_kvm_enter ?? "";
+  f.on_kvm_leave.value = s.on_kvm_leave ?? "";
 }
 $("#settings").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -653,6 +659,12 @@ $("#settings").addEventListener("submit", async (e) => {
     ...state.settings,
     clipboard_files_max_mb: Number(f.clipboard_files_max_mb.value),
     drag_files: f.drag_files.checked,
+    kvm_cross_modifier: f.kvm_cross_modifier.value,
+    kvm_block_corners: f.kvm_block_corners.checked,
+    kvm_fullscreen_guard: f.kvm_fullscreen_guard.checked,
+    keep_awake: f.keep_awake.checked,
+    on_kvm_enter: f.on_kvm_enter.value.trim(),
+    on_kvm_leave: f.on_kvm_leave.value.trim(),
     device_name: f.device_name.value.trim(),
     download_dir: f.download_dir.value.trim(),
     remote_fps: Number(f.remote_fps.value),
@@ -838,6 +850,9 @@ T.event.listen("agent", ({ payload: ev }) => {
       break;
     case "kvm":
       refresh();
+      break;
+    case "kvm_locked":
+      toast(ev.locked ? "Pointer locked to this computer (Ctrl+Alt+L to unlock)" : "Pointer unlocked");
       break;
     case "error":
       toast(ev.message, 6000);
