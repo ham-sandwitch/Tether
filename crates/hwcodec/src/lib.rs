@@ -214,7 +214,9 @@ mod tests {
         assert_eq!(split_annexb(&d), vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
     }
 
-    /// Hardware encode then hardware decode, where both exist.
+    /// Hardware encode then hardware decode, where both exist. A flat
+    /// colour must come back nearly exact (catches a colour-matrix or range
+    /// mismatch); a detailed picture within the usual H.264 loss.
     #[test]
     fn decodes_when_available() {
         let (w, h) = (640, 368);
@@ -222,12 +224,27 @@ mod tests {
             eprintln!("skipping: no hardware codec");
             return;
         };
-        let img: Vec<u8> = (0..w * h).flat_map(|i| [(i % 200) as u8, 120, 60, 255]).collect();
-        let f = enc.encode_rgba(&img, true).unwrap().expect("first frame");
+        let mean_error = |img: &[u8], out: &[u8]| {
+            let (mut sum, mut n) = (0u64, 0u64);
+            for (a, b) in out.chunks_exact(4).zip(img.chunks_exact(4)) {
+                for c in 0..3 {
+                    sum += (a[c] as i64 - b[c] as i64).unsigned_abs();
+                    n += 1;
+                }
+            }
+            sum as f64 / n as f64
+        };
+        let flat: Vec<u8> = (0..w * h).flat_map(|_| [200u8, 120, 60, 255]).collect();
+        let detail: Vec<u8> = (0..w * h).flat_map(|i| [(i % 200) as u8, 120, ((i / w) % 256) as u8, 255]).collect();
         let mut out = vec![0u8; (w * h * 4) as usize];
+        let f = enc.encode_rgba(&flat, true).unwrap().expect("first frame");
         assert!(dec.decode_into(&f.data, w, h, &mut out).unwrap());
-        let err: u64 = out.iter().zip(&img).map(|(a, b)| (*a as i64 - *b as i64).unsigned_abs()).sum();
-        assert!(err / (w * h * 4) as u64 <= 12, "mean error {}", err / (w * h * 4) as u64);
+        let e = mean_error(&flat, &out);
+        assert!(e <= 4.0, "flat colour came back off by {e:.1} on average: {:?}", &out[..4]);
+        let f = enc.encode_rgba(&detail, true).unwrap().expect("second frame");
+        assert!(dec.decode_into(&f.data, w, h, &mut out).unwrap());
+        let e = mean_error(&detail, &out);
+        assert!(e <= 16.0, "detailed picture off by {e:.1} on average");
     }
 
     #[test]
