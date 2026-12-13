@@ -114,8 +114,8 @@ mod imp {
                     _ => None,
                 };
                 if let Some(ev) = ev {
-                    // Only pointer moves matter while not grabbing.
-                    if grab || matches!(ev, HookEvent::Move { .. }) {
+                    // Only pointer moves and buttons matter while not grabbing.
+                    if grab || matches!(ev, HookEvent::Move { .. } | HookEvent::Input(InputEvent::Button { .. })) {
                         send(ev);
                     }
                 }
@@ -280,7 +280,7 @@ mod imp {
                     }
                     let grabbing = grab.load(Ordering::SeqCst);
                     if let Some(ev) = translate(ty, e) {
-                        if grabbing || matches!(ev, HookEvent::Move { .. }) {
+                        if grabbing || matches!(ev, HookEvent::Move { .. } | HookEvent::Input(InputEvent::Button { .. })) {
                             let _ = tx.lock().unwrap().send(ev);
                         }
                     }

@@ -220,6 +220,9 @@ pub enum Control {
     /// The user arranged screens: the receiver's screens sit at (`dx`, `dy`)
     /// in the sender's coordinates. The receiver stores the mirror image.
     Layout { dx: i32, dy: i32 },
+    /// Files dragged across the screen edge onto the receiver. It fetches
+    /// them like copied files ([`StreamKind::ClipboardFetch`] with `hash`).
+    DragFiles { hash: [u8; 32], entries: Vec<FileEntry> },
 
     /// Error the peer should show to the user.
     Error(String),

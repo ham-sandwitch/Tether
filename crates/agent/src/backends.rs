@@ -195,7 +195,7 @@ fn start_clipboard(inner: &Arc<Inner>, factory: Factory<Box<dyn ClipboardBackend
                     Copied::Files { paths, .. } if paths.iter().any(|p| crate::clipfiles::is_cached(&inner, p)) => continue,
                     Copied::Files { hash, paths } => match tether_clipboard::list_files(&paths, crate::clipfiles::MAX_FILES) {
                         Ok(list) if !list.entries.is_empty() => {
-                            inner.features.offered.add(hash, list.sources);
+                            inner.features.offered.add(hash, list.sources, None);
                             ClipboardItem { hash, content: ClipboardContent::Files(list.entries) }
                         }
                         Ok(_) => continue,

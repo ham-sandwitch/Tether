@@ -18,6 +18,9 @@ pub struct Settings {
     /// Files copied on another computer are fetched for pasting up to this
     /// many megabytes per copy.
     pub clipboard_files_max_mb: u32,
+    /// Files dragged to a screen edge go to the other computer (shared
+    /// keyboard & mouse).
+    pub drag_files: bool,
 }
 
 fn default_name() -> String {
@@ -41,7 +44,7 @@ impl Default for Settings {
         let download_dir = directories::UserDirs::new()
             .and_then(|u| u.download_dir().map(|d| d.join("Tether")))
             .unwrap_or_else(|| std::env::temp_dir().join("Tether"));
-        Self { device_name: default_name(), download_dir, muted_apps: Vec::new(), remote_fps: 30, clipboard_files_max_mb: 500 }
+        Self { device_name: default_name(), download_dir, muted_apps: Vec::new(), remote_fps: 30, clipboard_files_max_mb: 500, drag_files: true }
     }
 }
 

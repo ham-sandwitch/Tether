@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tether_agent::{Agent, AgentConfig, AgentEvent, PeerView, Settings};
 use tether_net::Permissions;
 use tether_proto::SystemAction;
@@ -458,6 +458,23 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// Where files dragged to the screen edge can be dropped to go across: a
+/// small bar under the pointer, shown only during such a drag. (x, y) is in
+/// pointer coordinates: points on macOS, pixels on Windows.
+fn place_drop_zone(w: &WebviewWindow, x: f64, y: f64, vertical: bool) {
+    let (thick, long) = (12.0, 240.0);
+    let (ww, wh) = if vertical { (thick, long) } else { (long, thick) };
+    if cfg!(target_os = "macos") {
+        let _ = w.set_size(tauri::LogicalSize::new(ww, wh));
+        let _ = w.set_position(tauri::LogicalPosition::new(x - ww / 2.0, y - wh / 2.0));
+    } else {
+        let k = w.scale_factor().unwrap_or(1.0);
+        let _ = w.set_size(tauri::PhysicalSize::new(ww * k, wh * k));
+        let _ = w.set_position(tauri::PhysicalPosition::new((x - ww * k / 2.0).round() as i32, (y - wh * k / 2.0).round() as i32));
+    }
+    let _ = w.show();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--viewer") {
@@ -484,6 +501,21 @@ fn main() {
             init_logging(&log_dir);
             let agent = tauri::async_runtime::block_on(Agent::start(cfg))?;
             app.manage(agent.clone());
+
+            // Drop spot for dragging files to the other computer (hidden until needed).
+            let drop_zone = WebviewWindowBuilder::new(app, "dropzone", WebviewUrl::App("dropzone.html".into()))
+                .title("Drop to send across")
+                .decorations(false)
+                .always_on_top(true)
+                .visible_on_all_workspaces(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .shadow(false)
+                .focused(false)
+                .focusable(false)
+                .visible(false)
+                .inner_size(12.0, 240.0)
+                .build()?;
 
             // Tray / menu-bar icon.
             let open = MenuItem::with_id(app, "open", "Open Tether", true, None::<&str>)?;
@@ -527,6 +559,15 @@ fn main() {
                     };
                     match &ev {
                         AgentEvent::RemoteRequest { .. } | AgentEvent::PairingCode { .. } => show_main(&handle),
+                        AgentEvent::DragEdge { show: true, x, y, vertical } => place_drop_zone(&drop_zone, *x, *y, *vertical),
+                        AgentEvent::DragEdge { show: false, .. } => {
+                            let _ = drop_zone.hide();
+                        }
+                        AgentEvent::Reveal { path } => {
+                            if let Err(e) = tauri_plugin_opener::reveal_item_in_dir(path) {
+                                tracing::warn!("showing {path}: {e}");
+                            }
+                        }
                         AgentEvent::Hosting { name, active, .. } => {
                             let tip = if *active { format!("Tether — {name} is viewing this screen") } else { "Tether".into() };
                             let _ = tray.set_tooltip(Some(tip));
@@ -548,6 +589,16 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "dropzone" {
+                // Files dragged onto the drop spot: take them across.
+                if let WindowEvent::DragDrop(DragDropEvent::Enter { paths, .. }) = event {
+                    if !paths.is_empty() {
+                        window.app_handle().state::<Agent>().drop_across(paths.clone());
+                    }
+                    let _ = window.hide();
+                }
+                return;
+            }
             // Closing the window keeps Tether running in the tray.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();

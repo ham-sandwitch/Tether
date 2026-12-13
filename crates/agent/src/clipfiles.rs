@@ -23,21 +23,34 @@ const KEEP: usize = 3;
 
 /// File lists this computer copied, newest last, for peers to fetch.
 #[derive(Default)]
-pub struct Offered(Mutex<VecDeque<([u8; 32], Vec<PathBuf>)>>);
+pub struct Offered(Mutex<VecDeque<OfferedFiles>>);
+
+struct OfferedFiles {
+    hash: [u8; 32],
+    sources: Vec<PathBuf>,
+    /// Dragged to this peer only; `None` for copies, which any peer allowed
+    /// to sync the clipboard may fetch.
+    to: Option<String>,
+}
 
 impl Offered {
-    pub fn add(&self, hash: [u8; 32], sources: Vec<PathBuf>) {
+    pub fn add(&self, hash: [u8; 32], sources: Vec<PathBuf>, to: Option<String>) {
         let mut q = self.0.lock().unwrap();
-        q.retain(|(h, _)| *h != hash);
-        q.push_back((hash, sources));
+        q.retain(|o| o.hash != hash);
+        q.push_back(OfferedFiles { hash, sources, to });
         while q.len() > KEEP {
             q.pop_front();
         }
     }
 
-    fn get(&self, hash: &[u8; 32], index: u32) -> Option<PathBuf> {
+    fn get(&self, hash: &[u8; 32], index: u32, peer: &str, clipboard_allowed: bool) -> Option<PathBuf> {
         let q = self.0.lock().unwrap();
-        q.iter().find(|(h, _)| h == hash).and_then(|(_, s)| s.get(index as usize).cloned())
+        let o = q.iter().find(|o| o.hash == *hash)?;
+        let allowed = match &o.to {
+            Some(p) => p == peer,
+            None => clipboard_allowed,
+        };
+        o.sources.get(index as usize).filter(|_| allowed).cloned()
     }
 }
 
@@ -47,7 +60,7 @@ pub async fn serve(inner: &Arc<Inner>, s: &Arc<PeerSession>, mut send: quinn::Se
         Ok(Some(r)) => r,
         _ => return,
     };
-    let path = inner.features.offered.get(&req.hash, req.index).filter(|_| inner.permissions(&s.peer_id).clipboard);
+    let path = inner.features.offered.get(&req.hash, req.index, &s.peer_id, inner.permissions(&s.peer_id).clipboard);
     let Some(path) = path else {
         let _ = send.reset(1u32.into());
         return;
@@ -145,7 +158,10 @@ pub fn on_offer(inner: &Arc<Inner>, s: &Arc<PeerSession>, hash: [u8; 32], entrie
         };
         let root = cache_root(&inner);
         let dir = root.join(hex(&hash));
-        let result = fetch(&inner, &s, hash, &entries, &dir, &root, transfer_id, &name, total).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        prune(&root, KEEP);
+        let result = fetch(&inner, &s, hash, &entries, &dir, transfer_id, &name, total).await;
         let (path, error) = match result {
             Ok(fetched) => {
                 inner.features.clipboard(ClipIn::Files { hash, paths: top_level(&dir, &entries, &fetched) });
@@ -157,6 +173,57 @@ pub fn on_offer(inner: &Arc<Inner>, s: &Arc<PeerSession>, hash: [u8; 32], entrie
     });
 }
 
+/// Files were dragged across the edge onto this computer: fetch them into
+/// the download folder and show them there.
+pub fn on_drag(inner: &Arc<Inner>, s: &Arc<PeerSession>, hash: [u8; 32], entries: Vec<FileEntry>) {
+    if !inner.permissions(&s.peer_id).files || entries.is_empty() {
+        let _ = s.send(tether_proto::Control::Error("files from this device are turned off on the other computer".into()));
+        return;
+    }
+    let inner = inner.clone();
+    let s = s.clone();
+    tokio::spawn(async move {
+        let transfer_id = crate::js_id();
+        let total: u64 = entries.iter().map(|e| e.size).sum();
+        let name = match entries.len() {
+            1 => entries[0].path.rsplit('/').next().unwrap_or("file").to_string(),
+            n => format!("{n} files"),
+        };
+        let dir = inner.settings.lock().unwrap().download_dir.clone();
+        let result = async {
+            tokio::fs::create_dir_all(&dir).await?;
+            fetch(&inner, &s, hash, &entries, &dir, transfer_id, &name, total).await
+        }
+        .await;
+        let (path, error) = match result {
+            Ok(fetched) => {
+                let top = top_level(&dir, &entries, &fetched);
+                if let Some(first) = top.first() {
+                    inner.emit(AgentEvent::Reveal { path: first.display().to_string() });
+                }
+                (top.first().map(|p| p.display().to_string()), None)
+            }
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        inner.emit(AgentEvent::FileFinished { transfer_id, peer_id: s.peer_id.clone(), name, incoming: true, path, error });
+    });
+}
+
+/// Send files dropped on the screen edge to `peer`.
+pub fn send_drag(inner: &Arc<Inner>, peer: &str, paths: Vec<PathBuf>) {
+    let Some(s) = inner.session(peer) else { return };
+    let inner = inner.clone();
+    std::thread::spawn(move || match tether_clipboard::list_files(&paths, MAX_FILES) {
+        Ok(list) if !list.entries.is_empty() => {
+            let hash = tether_clipboard::files_hash(&paths);
+            inner.features.offered.add(hash, list.sources, Some(s.peer_id.clone()));
+            let _ = s.send(tether_proto::Control::DragFiles { hash, entries: list.entries });
+        }
+        Ok(_) => {}
+        Err(e) => inner.emit(AgentEvent::Error { message: format!("Can't drag those across: {e:#}") }),
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch(
     inner: &Arc<Inner>,
@@ -164,14 +231,10 @@ async fn fetch(
     hash: [u8; 32],
     entries: &[FileEntry],
     dir: &Path,
-    root: &Path,
     transfer_id: u64,
     name: &str,
     total: u64,
 ) -> Result<Vec<PathBuf>> {
-    let _ = tokio::fs::remove_dir_all(dir).await;
-    tokio::fs::create_dir_all(dir).await?;
-    prune(root, KEEP);
     let mut fetched = Vec::with_capacity(entries.len());
     let mut before = 0u64;
     let mut last = Instant::now();
@@ -231,5 +294,21 @@ mod tests {
         ];
         let fetched = vec![d.join("notes (1).txt"), d.join("photos/a.jpg"), d.join("photos/b/c.jpg")];
         assert_eq!(top_level(d, &entries, &fetched), vec![d.join("notes (1).txt"), d.join("photos")]);
+    }
+
+    #[test]
+    fn dragged_files_are_only_for_the_computer_they_were_dragged_to() {
+        let o = Offered::default();
+        o.add([1; 32], vec![PathBuf::from("/a")], Some("mac".into()));
+        o.add([2; 32], vec![PathBuf::from("/b")], None);
+        assert_eq!(o.get(&[1; 32], 0, "mac", false), Some(PathBuf::from("/a")));
+        assert_eq!(o.get(&[1; 32], 0, "laptop", true), None);
+        assert_eq!(o.get(&[2; 32], 0, "laptop", true), Some(PathBuf::from("/b")));
+        assert_eq!(o.get(&[2; 32], 0, "laptop", false), None);
+        assert_eq!(o.get(&[2; 32], 5, "laptop", true), None);
+        for i in 3..7 {
+            o.add([i; 32], vec![], None);
+        }
+        assert_eq!(o.get(&[2; 32], 0, "laptop", true), None, "only the last few are kept");
     }
 }

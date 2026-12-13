@@ -147,6 +147,12 @@ pub enum Action {
     Warp(f64, f64),
     /// Control came back without the peer asking (hotkey); tell it.
     Leave,
+    /// Something is being dragged against the edge at (x, y) while a button
+    /// is held (no crossing then). `vertical` says the edge runs up and down.
+    /// Files dropped there can go across.
+    EdgeDrag { x: f64, y: f64, vertical: bool },
+    /// That drag ended or moved away from the edge.
+    EdgeDragEnd,
 }
 
 /// The machine whose keyboard and mouse are being shared.
@@ -162,11 +168,16 @@ pub struct Controller {
     armed: bool,
     /// Where the pointer left, to put it back after the hotkey.
     left_at: (f64, f64),
+    /// Mouse buttons held down here (no crossing while dragging).
+    buttons: Vec<tether_proto::MouseButton>,
+    /// A drag is against the edge: where the pointer is, and where it would
+    /// land on the other computer.
+    edge_drag: Option<((f64, f64), (f64, f64))>,
 }
 
 impl Controller {
     pub fn new(local: Vec<Rect>, peer: Vec<Rect>) -> Self {
-        Self { local, peer, remote: false, held: Vec::new(), armed: true, left_at: (0.0, 0.0) }
+        Self { local, peer, remote: false, held: Vec::new(), armed: true, left_at: (0.0, 0.0), buttons: Vec::new(), edge_drag: None }
     }
 
     pub fn is_remote(&self) -> bool {
@@ -175,9 +186,31 @@ impl Controller {
 
     pub fn on_hook(&mut self, ev: HookEvent) -> Vec<Action> {
         if !self.remote {
-            if let HookEvent::Move { x, y, dx, dy } = ev {
-                match crossing(&self.local, &self.peer, x, y, dx, dy) {
-                    None => self.armed = true,
+            match ev {
+                HookEvent::Input(InputEvent::Button { button, down }) => {
+                    self.buttons.retain(|b| *b != button);
+                    if down {
+                        self.buttons.push(button);
+                    } else if self.buttons.is_empty() && self.edge_drag.take().is_some() {
+                        return vec![Action::EdgeDragEnd];
+                    }
+                }
+                HookEvent::Move { x, y, dx, dy } => match crossing(&self.local, &self.peer, x, y, dx, dy) {
+                    None => {
+                        self.armed = true;
+                        // Moving along the edge doesn't count as leaving it.
+                        let near = self.edge_drag.map(|((ex, ey), _)| (ex - x).abs().max((ey - y).abs()) < 40.0).unwrap_or(false);
+                        if !near && self.edge_drag.take().is_some() {
+                            return vec![Action::EdgeDragEnd];
+                        }
+                    }
+                    // Like moving a window between monitors: dragging stays here.
+                    Some(to) if !self.buttons.is_empty() => {
+                        if self.buttons == [tether_proto::MouseButton::Left] && self.edge_drag.is_none() {
+                            self.edge_drag = Some(((x, y), to));
+                            return vec![Action::EdgeDrag { x, y, vertical: (to.0 - x).abs() > (to.1 - y).abs() }];
+                        }
+                    }
                     Some((px, py)) if self.armed => {
                         self.remote = true;
                         self.armed = false;
@@ -186,7 +219,8 @@ impl Controller {
                         return vec![Action::Grab(true), Action::Enter { x: px, y: py }];
                     }
                     Some(_) => {}
-                }
+                },
+                _ => {}
             }
             return vec![];
         }
@@ -216,6 +250,22 @@ impl Controller {
         }
     }
 
+    /// Files were dropped on the edge during a drag: go across with them.
+    /// Empty if no drag is against the edge.
+    pub fn drop_across(&mut self) -> Vec<Action> {
+        let Some(((x, y), (px, py))) = self.edge_drag.take() else { return vec![] };
+        if self.remote {
+            return vec![];
+        }
+        self.remote = true;
+        self.armed = false;
+        self.held.clear();
+        // The button is still down here; its release goes across harmlessly.
+        self.buttons.clear();
+        self.left_at = nearest_point(&self.local, x, y, INSET);
+        vec![Action::EdgeDragEnd, Action::Grab(true), Action::Enter { x: px, y: py }]
+    }
+
     /// The peer handed control back; the pointer left it at (x, y) in this
     /// computer's coordinates.
     pub fn on_peer_leave(&mut self, x: f64, y: f64) -> Vec<Action> {
@@ -236,6 +286,7 @@ impl Controller {
     fn come_back(&mut self, (x, y): (f64, f64)) -> Vec<Action> {
         self.remote = false;
         self.held.clear();
+        self.buttons.clear();
         vec![Action::Grab(false), Action::Warp(x, y)]
     }
 }
@@ -430,5 +481,48 @@ mod tests {
     fn union_of_displays() {
         let u = Rect::union(&[screen(), r(1920.0, -200.0, 1440.0, 900.0)]).unwrap();
         assert_eq!(u, r(0.0, -200.0, 3360.0, 1280.0));
+    }
+
+    fn button(down: bool) -> HookEvent {
+        HookEvent::Input(InputEvent::Button { button: tether_proto::MouseButton::Left, down })
+    }
+
+    #[test]
+    fn dragging_stays_here_and_files_can_go_across() {
+        let mut c = Controller::new(vec![screen()], vec![r(1920.0, 0.0, 1512.0, 982.0)]);
+        c.on_hook(mv(1000.0, 500.0));
+        c.on_hook(button(true));
+        // Dragging something to the edge doesn't cross; it offers a drop spot.
+        let a = c.on_hook(push(1919.0, 500.0, 5.0, 0.0));
+        assert_eq!(a, vec![Action::EdgeDrag { x: 1919.0, y: 500.0, vertical: true }]);
+        assert!(c.on_hook(push(1919.0, 510.0, 5.0, 1.0)).is_empty());
+        assert!(!c.is_remote());
+        // Dropping files there goes across where the pointer is.
+        let a = c.drop_across();
+        assert_eq!(a, vec![Action::EdgeDragEnd, Action::Grab(true), Action::Enter { x: 1923.0, y: 500.0 }]);
+        assert!(c.is_remote());
+        assert!(c.drop_across().is_empty());
+        // The button's release is forwarded like any other input.
+        assert_eq!(c.on_hook(button(false)), vec![Action::Forward(InputEvent::Button { button: tether_proto::MouseButton::Left, down: false })]);
+    }
+
+    #[test]
+    fn a_drag_that_ends_or_leaves_the_edge_hides_the_drop_spot() {
+        let mut c = Controller::new(vec![screen()], vec![r(1920.0, 0.0, 1512.0, 982.0)]);
+        c.on_hook(button(true));
+        assert!(!c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).is_empty());
+        assert_eq!(c.on_hook(button(false)), vec![Action::EdgeDragEnd]);
+        // Released: crossing works again.
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).contains(&Action::Grab(true)));
+
+        let mut c = Controller::new(vec![screen()], vec![r(1920.0, 0.0, 1512.0, 982.0)]);
+        c.on_hook(button(true));
+        c.on_hook(push(1919.0, 500.0, 5.0, 0.0));
+        assert_eq!(c.on_hook(push(1700.0, 500.0, -50.0, 0.0)), vec![Action::EdgeDragEnd]);
+        assert!(c.drop_across().is_empty());
+        // Right-button drags don't offer a drop spot, and don't cross.
+        let mut c = Controller::new(vec![screen()], vec![r(1920.0, 0.0, 1512.0, 982.0)]);
+        c.on_hook(HookEvent::Input(InputEvent::Button { button: tether_proto::MouseButton::Right, down: true }));
+        assert!(c.on_hook(push(1919.0, 500.0, 5.0, 0.0)).is_empty());
     }
 }

@@ -7,6 +7,7 @@ Tether links your Windows and Mac computers on the same network:
 - **Clipboard sync.** Copy on one computer, paste on the other: text, images, and files and folders copied in Explorer or Finder (fetched in the background, up to a size you choose in Settings).
 - **File transfer.** Drop files on a device to send them. Interrupted transfers resume, and every file is checked with SHA-256 when it arrives.
 - **Shared keyboard and mouse.** Arrange both computers' screens the way they sit on your desk, then move the pointer across to control the other computer with this keyboard and mouse, like a software KVM switch.
+- **Drag files across (experimental).** With shared keyboard & mouse, drag files to the screen edge that leads to the other computer and drop them on the blue bar that appears: the pointer moves across and the files arrive in its Tether downloads folder, shown in Explorer or Finder.
 - **Natural shortcuts.** Ctrl+C on a PC keyboard becomes ⌘C on the Mac (and back), along with word jumps, Home/End, Alt+Tab and Alt+F4. Scroll direction and pointer speed can be set per device.
 - **Wake-on-LAN and power actions.** Wake, lock, sleep, restart or shut down the other computer.
 
@@ -108,6 +109,7 @@ Devices find each other with mDNS (`_tether._udp`) and, because routers and OS m
 - **Reserved shortcuts stay local.** While viewing, shortcuts the local OS reserves (Cmd+Tab, the Windows key, Ctrl+Alt+Del) act on the local computer. On Windows, the UAC secure desktop cannot be controlled remotely.
 - **Shared keyboard and mouse.** Only one linked device at a time. The return hotkey is Ctrl+Alt+Esc. The pointer crosses only where the arranged screens touch, as between monitors of one computer. Screen sizes are in each system's own pointer units, so a Mac's screen can look smaller than it is next to a high-resolution PC monitor.
 - **No audio.** Remote desktop has no audio.
+- **Dragging across.** While a mouse button is held, the pointer stays on this computer's screens (as when moving a window between monitors); only files dropped on the edge bar go across. They land in the downloads folder rather than in the app under the pointer.
 - **Pasting files.** Files copied on the other computer can be pasted once they have arrived; the Transfers tab shows progress. More than 2,000 files in one copy are not offered. Use Send files for very large copies.
 - **LAN only.** There is no internet relay yet (see "Internet access later" above).
 - **No Apple or Microsoft signature.** The Mac app is signed with Tether's own certificate (see above), not an Apple Developer ID, so Gatekeeper needs right-click › Open the first time. Windows SmartScreen also shows a warning. Removing those warnings needs an Apple Developer ID (and notarization) and a Windows code-signing certificate.

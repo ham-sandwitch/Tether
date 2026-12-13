@@ -516,3 +516,39 @@ async fn copied_files_paste_on_the_other_computer() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(fb.clip_files.lock().unwrap().as_ref().unwrap()[0].ends_with("Holiday"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_dragged_across_land_in_downloads_and_are_shown() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let b = agent(db.path(), &fakes).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+
+    let src = da.path().join("src");
+    std::fs::create_dir_all(src.join("Report")).unwrap();
+    std::fs::write(src.join("Report/draft.docx"), b"draft").unwrap();
+    std::fs::write(src.join("Report/figure.png"), b"png").unwrap();
+    let mut events = b.subscribe();
+    a.drag_files_to(&idb, vec![src.join("Report")]);
+    let shown = next_event(&mut events, |e| matches!(e, AgentEvent::Reveal { .. })).await;
+    let AgentEvent::Reveal { path } = shown else { unreachable!() };
+    let folder = db.path().join("downloads").join("Report");
+    assert_eq!(PathBuf::from(&path), folder);
+    assert_eq!(std::fs::read(folder.join("draft.docx")).unwrap(), b"draft");
+    assert_eq!(std::fs::read(folder.join("figure.png")).unwrap(), b"png");
+    let done = next_event(&mut events, |e| matches!(e, AgentEvent::FileFinished { .. })).await;
+    assert!(matches!(done, AgentEvent::FileFinished { ref name, error: None, .. } if name == "2 files"), "{done:?}");
+
+    // With files from A turned off, B refuses and A says why.
+    let mut p = b.peers().into_iter().find(|p| p.id == ida).unwrap().permissions.unwrap();
+    p.files = false;
+    b.set_permissions(&ida, p).unwrap();
+    let mut a_events = a.subscribe();
+    a.drag_files_to(&idb, vec![src.join("Report/draft.docx")]);
+    let e = next_event(&mut a_events, |e| matches!(e, AgentEvent::Error { .. })).await;
+    assert!(format!("{e:?}").contains("turned off"), "{e:?}");
+}

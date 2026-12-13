@@ -106,6 +106,11 @@ pub enum AgentEvent {
     NotificationsStatus { status: String, detail: Option<String> },
     SystemActionResult { peer_id: String, action: SystemAction, ok: bool, error: Option<String> },
     Kvm { peer_id: String, active: bool },
+    /// Files are being dragged against the screen edge at (x, y), in pointer
+    /// coordinates: show a spot to drop them on (hide it when `show` is false).
+    DragEdge { show: bool, x: f64, y: f64, vertical: bool },
+    /// Files arrived by dragging: show them in the file manager.
+    Reveal { path: String },
     Error { message: String },
 }
 
@@ -274,6 +279,19 @@ impl Agent {
 
     pub fn device_id(&self) -> String {
         self.inner.my_id()
+    }
+
+    /// Files were dropped on the screen-edge drop spot: take them, and the
+    /// pointer, to the other computer.
+    pub fn drop_across(&self, paths: Vec<PathBuf>) {
+        kvm::drop_across(&self.inner, paths);
+    }
+
+    /// Send files to `peer_id` as if dropped on the screen edge (for tests;
+    /// the pointer stays put).
+    #[doc(hidden)]
+    pub fn drag_files_to(&self, peer_id: &str, paths: Vec<PathBuf>) {
+        clipfiles::send_drag(&self.inner, peer_id, paths);
     }
 
     /// This computer's screens, for arranging them next to another's.

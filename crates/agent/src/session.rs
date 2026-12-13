@@ -401,6 +401,7 @@ fn handle_control(inner: &Arc<Inner>, s: &Arc<PeerSession>, m: Control) {
             }
         }
         Control::KvmLeave { x, y } => crate::kvm::on_peer_leave(inner, &s.peer_id, x, y),
+        Control::DragFiles { hash, entries } => crate::clipfiles::on_drag(inner, s, hash, entries),
         Control::Layout { dx, dy } => {
             // Keep both computers' arrangement the same, mirrored.
             let layout = tether_net::Layout { dx: -dx, dy: -dy };

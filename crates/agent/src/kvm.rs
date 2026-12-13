@@ -17,6 +17,8 @@ enum Cmd {
     PeerLeave { peer: String, x: f64, y: f64 },
     PeerGone(String),
     Reconfigure,
+    /// Files were dropped on the edge drop spot.
+    DropAcross(Vec<std::path::PathBuf>),
 }
 
 #[derive(Default)]
@@ -117,6 +119,10 @@ fn stop_receiving(inner: &Inner, peer_id: &str) {
     }
 }
 
+pub fn drop_across(inner: &Inner, paths: Vec<std::path::PathBuf>) {
+    inner.kvm.send(Cmd::DropAcross(paths));
+}
+
 pub fn on_peer_leave(inner: &Inner, peer_id: &str, x: f64, y: f64) {
     inner.kvm.send(Cmd::PeerLeave { peer: peer_id.to_string(), x, y });
     // The hotkey on the other computer also ends our side of it.
@@ -180,6 +186,19 @@ fn run(weak: Weak<Inner>, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Cmd>) {
                     execute(&inner, hook.as_ref(), d, actions);
                 }
             }
+            Cmd::DropAcross(paths) => {
+                let Some(d) = cur.as_mut() else { continue };
+                let actions = d.ctl.drop_across();
+                if actions.is_empty() {
+                    continue;
+                }
+                // Cancel the drag here, then go across and send the files.
+                for down in [true, false] {
+                    inner.features.inject(InjectMsg { ev: InputEvent::Key { key: tether_proto::Key::Escape, down }, target: None, after: None });
+                }
+                execute(&inner, hook.as_ref(), d, actions);
+                crate::clipfiles::send_drag(&inner, &d.peer, paths);
+            }
             Cmd::PeerGone(peer) => {
                 if let Some(d) = cur.as_mut().filter(|d| d.peer == peer) {
                     let actions = d.ctl.on_peer_gone();
@@ -222,6 +241,12 @@ fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, d: &mut Driving,
                 }
             }
             Action::Warp(x, y) => tether_input::warp_cursor(x, y),
+            Action::EdgeDrag { x, y, vertical } => {
+                if inner.settings.lock().unwrap().drag_files {
+                    inner.emit(AgentEvent::DragEdge { show: true, x, y, vertical });
+                }
+            }
+            Action::EdgeDragEnd => inner.emit(AgentEvent::DragEdge { show: false, x: 0.0, y: 0.0, vertical: false }),
             Action::Leave => {
                 if let Some(s) = &s {
                     let _ = s.send(Control::KvmLeave { x: 0.0, y: 0.0 });

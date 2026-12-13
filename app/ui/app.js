@@ -616,6 +616,7 @@ function fillSettings() {
   f.remote_fps.value = String(s.remote_fps);
   f.muted_apps.value = s.muted_apps.join("\n");
   f.clipboard_files_max_mb.value = String(s.clipboard_files_max_mb ?? 500);
+  f.drag_files.checked = s.drag_files ?? true;
 }
 $("#settings").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -623,6 +624,7 @@ $("#settings").addEventListener("submit", async (e) => {
   const settings = {
     ...state.settings,
     clipboard_files_max_mb: Number(f.clipboard_files_max_mb.value),
+    drag_files: f.drag_files.checked,
     device_name: f.device_name.value.trim(),
     download_dir: f.download_dir.value.trim(),
     remote_fps: Number(f.remote_fps.value),
