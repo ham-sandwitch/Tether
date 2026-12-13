@@ -53,6 +53,36 @@ jobs:
           node-version: 22
       - run: npm ci
         working-directory: app
+      # macOS ties Screen Recording and Accessibility to the app's signature.
+      # Signing with the same certificate every build (repository secrets
+      # MACOS_CERTIFICATE, a base64 .p12, and MACOS_CERTIFICATE_PASSWORD)
+      # lets those permissions survive updates. Without it the app is signed
+      # ad hoc (tauri.conf.json), which macOS treats as new on every build.
+      - name: Signing certificate (macOS)
+        if: matrix.os == 'macos-latest'
+        env:
+          CERT: ${{ secrets.MACOS_CERTIFICATE }}
+          CERT_PW: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$CERT" ]; then
+            echo "::warning::MACOS_CERTIFICATE is not set; signing ad hoc, so macOS forgets permissions after each update"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpw=$(openssl rand -hex 16)
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$CERT_PW" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          openssl pkcs12 -in "$RUNNER_TEMP/cert.p12" -passin env:CERT_PW -nokeys -out "$RUNNER_TEMP/cert.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert.pem" \
+            || echo "::warning::could not mark the certificate as trusted"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security find-identity -p codesigning "$kc"
+          echo "APPLE_SIGNING_IDENTITY=Tether Self-Signed Code Signing" >> "$GITHUB_ENV"
       # In-app updates: with the signing key (repository secret
       # TAURI_SIGNING_PRIVATE_KEY, plus _PASSWORD) the build also makes signed
       # update files. Without it (forks, pull requests) it skips them.
@@ -69,6 +99,13 @@ jobs:
             echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; building without in-app update files"
             npx tauri build ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
           fi
+      - name: Check the macOS signature
+        if: matrix.os == 'macos-latest'
+        run: |
+          app=target/universal-apple-darwin/release/bundle/macos/Tether.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=2 "$app" 2>&1 | grep -E "Identifier|Authority|Signature|TeamIdentifier"
+          codesign -d -r- "$app"
       - uses: actions/upload-artifact@v5
         with:
           name: tether-${{ matrix.os }}

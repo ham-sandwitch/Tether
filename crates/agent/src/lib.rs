@@ -72,6 +72,10 @@ pub struct PeerView {
     pub kvm_active: bool,
     /// Last connection speed test.
     pub link: Option<LinkStats>,
+    /// Why the last attempt to connect failed, while offline.
+    pub last_error: Option<String>,
+    /// Where it was last connected, e.g. "192.168.1.20:47800".
+    pub last_addr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +118,8 @@ pub(crate) struct Inner {
     pub settings: Mutex<Settings>,
     pub settings_path: PathBuf,
     pub sessions: Mutex<HashMap<String, Arc<session::PeerSession>>>,
+    /// Why the last attempt to reach each offline peer failed.
+    pub last_error: Mutex<HashMap<String, String>>,
     pub discovered: Mutex<HashMap<String, DiscoveredPeer>>,
     pub events: broadcast::Sender<AgentEvent>,
     pub pairing: Mutex<Option<PairingWindow>>,
@@ -196,6 +202,7 @@ impl Agent {
             settings: Mutex::new(settings),
             settings_path,
             sessions: Mutex::new(HashMap::new()),
+            last_error: Mutex::new(HashMap::new()),
             discovered: Mutex::new(HashMap::new()),
             events,
             pairing: Mutex::new(None),
@@ -281,6 +288,7 @@ impl Agent {
         let sessions = inner.sessions.lock().unwrap();
         let discovered = inner.discovered.lock().unwrap();
         let kvm_peer = inner.kvm.active_peer();
+        let errors = inner.last_error.lock().unwrap().clone();
         let mut out: Vec<PeerView> = inner
             .store
             .lock()
@@ -302,6 +310,8 @@ impl Agent {
                     hosting: s.map(|s| s.is_hosting()).unwrap_or(false),
                     kvm_active: kvm_peer.as_deref() == Some(p.id.as_str()),
                     link: p.link,
+                    last_error: if s.is_some() { None } else { errors.get(&p.id).cloned() },
+                    last_addr: p.last_addr.map(|a| a.to_string()),
                 }
             })
             .collect();
@@ -320,6 +330,8 @@ impl Agent {
                     hosting: false,
                     kvm_active: false,
                     link: None,
+                    last_error: None,
+                    last_addr: None,
                 });
             }
         }
@@ -387,6 +399,19 @@ impl Agent {
         kvm::refresh(&self.inner);
         self.inner.emit(AgentEvent::PeersChanged);
         Ok(())
+    }
+
+    /// Try to reach a paired peer now, at every address it's known by.
+    pub async fn reconnect(&self, peer_id: &str) -> Result<()> {
+        let peer = self.inner.peer(peer_id).ok_or_else(|| anyhow!("not paired with {peer_id}"))?;
+        if self.inner.session(peer_id).is_some() {
+            return Ok(());
+        }
+        let addrs = session::peer_addrs(&self.inner, &peer);
+        if addrs.is_empty() {
+            bail!("no known address for {}; use Connect by address", peer.name);
+        }
+        session::dial_peer(&self.inner, peer_id, addrs).await
     }
 
     /// Connect now to a paired peer at a known address (useful when mDNS is
@@ -489,6 +514,7 @@ async fn discovery_loop(inner: Arc<Inner>, mut rx: tokio::sync::mpsc::Receiver<D
         match ev {
             DiscoveryEvent::Found(p) => {
                 let paired = inner.peer(&p.id).is_some();
+                let id = p.id.clone();
                 let online = inner.session(&p.id).is_some();
                 let addrs = p.addrs.clone();
                 inner.discovered.lock().unwrap().insert(p.id.clone(), p);
@@ -496,9 +522,7 @@ async fn discovery_loop(inner: Arc<Inner>, mut rx: tokio::sync::mpsc::Receiver<D
                 if paired && !online {
                     let i = inner.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = session::dial(&i, addrs).await {
-                            tracing::debug!("dial after discovery failed: {e}");
-                        }
+                        let _ = session::dial_peer(&i, &id, addrs).await;
                     });
                 }
             }

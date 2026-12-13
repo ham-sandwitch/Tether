@@ -84,12 +84,8 @@ pub async fn dial(inner: &Arc<Inner>, addrs: Vec<SocketAddr>) -> Result<()> {
         conn.close(2u32.into(), b"not paired");
         bail!("that device is not paired (or was reinstalled); pair it again");
     };
-    if let Some(s) = inner.session(&peer.id) {
-        if alive(&s.conn) {
-            conn.close(0u32.into(), b"duplicate");
-            return Ok(());
-        }
-    }
+    // Even if a session exists, finish the handshake: `register` decides
+    // which connection both sides keep, the same way on both.
     let (mut send, mut recv) = open_bi(&conn, StreamKind::Control).await?;
     write_frame(&mut send, &Control::Hello { version: PROTOCOL_VERSION, device: inner.device_info() }).await?;
     let hello = tokio::time::timeout(Duration::from_secs(5), read_frame::<_, Control>(&mut recv)).await??;
@@ -282,6 +278,7 @@ fn register(
         }
         p.last_addr = Some(conn.remote_address());
     });
+    inner.last_error.lock().unwrap().remove(&peer.id);
     tracing::info!(peer = %device.name, addr = %conn.remote_address(), "connected");
     inner.emit(AgentEvent::PeersChanged);
     crate::kvm::refresh(inner);
@@ -555,30 +552,66 @@ pub fn spawn_send_file(inner: &Arc<Inner>, s: &Arc<PeerSession>, path: PathBuf) 
 
 /// Keep trying to reach paired peers that are offline.
 pub async fn reconnect_loop(inner: Arc<Inner>) {
+    // Try soon after starting (where the peers were last seen), then every 10 s.
+    let mut wait = Duration::from_secs(1);
     loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(wait).await;
+        wait = Duration::from_secs(10);
         if inner.shut_down.load(Ordering::SeqCst) {
             return;
         }
+        // A session whose connection has died but hasn't been cleaned up
+        // yet must not block reconnecting.
+        inner.sessions.lock().unwrap().retain(|_, s| alive(&s.conn));
         let offline: Vec<PairedPeer> = {
             let sessions = inner.sessions.lock().unwrap();
             inner.store.lock().unwrap().all().iter().filter(|p| !sessions.contains_key(&p.id)).cloned().collect()
         };
         for p in offline {
-            let mut addrs: Vec<SocketAddr> =
-                inner.discovered.lock().unwrap().get(&p.id).map(|d| d.addrs.clone()).unwrap_or_default();
-            if let Some(a) = p.last_addr {
-                if !addrs.contains(&a) {
-                    addrs.push(a);
-                }
-            }
+            let addrs = peer_addrs(&inner, &p);
             if addrs.is_empty() {
                 continue;
             }
             let i = inner.clone();
             tokio::spawn(async move {
-                let _ = dial(&i, addrs).await;
+                let _ = dial_peer(&i, &p.id, addrs).await;
             });
         }
     }
+}
+
+/// Dial a paired peer, remembering why it failed (shown on its card).
+pub async fn dial_peer(inner: &Arc<Inner>, peer_id: &str, addrs: Vec<SocketAddr>) -> Result<()> {
+    let r = dial(inner, addrs.clone()).await;
+    let changed = {
+        let mut errors = inner.last_error.lock().unwrap();
+        match &r {
+            Ok(()) => errors.remove(peer_id).is_some(),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let changed = errors.get(peer_id) != Some(&msg);
+                if changed {
+                    tracing::info!(peer = peer_id, ?addrs, "could not connect: {msg}");
+                }
+                errors.insert(peer_id.to_string(), msg);
+                changed
+            }
+        }
+    };
+    if changed {
+        inner.emit(AgentEvent::PeersChanged);
+    }
+    r
+}
+
+/// Addresses to try for a paired peer: where discovery last saw it, then
+/// where it was last connected.
+pub fn peer_addrs(inner: &Inner, p: &PairedPeer) -> Vec<SocketAddr> {
+    let mut addrs: Vec<SocketAddr> = inner.discovered.lock().unwrap().get(&p.id).map(|d| d.addrs.clone()).unwrap_or_default();
+    if let Some(a) = p.last_addr {
+        if !addrs.contains(&a) {
+            addrs.push(a);
+        }
+    }
+    addrs
 }

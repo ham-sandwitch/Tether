@@ -55,6 +55,12 @@ async fn pair(agent: State<'_, Agent>, target: String, code: String) -> CmdResul
     agent.pair(&target, &code).await.map(|p| p.name).map_err(err)
 }
 
+/// Try to reach a paired device now.
+#[tauri::command]
+async fn reconnect(agent: State<'_, Agent>, peer_id: String) -> CmdResult<()> {
+    agent.reconnect(&peer_id).await.map_err(err)
+}
+
 #[tauri::command]
 async fn connect(agent: State<'_, Agent>, addr: String) -> CmdResult<()> {
     let addr = tether_agent::parse_peer_addr(&addr).map_err(err)?;
@@ -412,12 +418,17 @@ fn log_path() -> Option<PathBuf> {
 
 static LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Log to stderr and to `tether.log` in the config folder (new each start),
-/// so problems on someone's machine can be diagnosed. Panics are logged too.
+/// Log to stderr and to `tether.log` in the config folder, so problems on
+/// someone's machine can be diagnosed. The log is kept across starts (the
+/// previous 2 MB move to `tether.old.log`). Panics are logged too.
 fn init_logging(dir: &std::path::Path) {
     use tracing_subscriber::fmt::writer::MakeWriterExt;
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
-    let file = std::fs::create_dir_all(dir).and_then(|_| std::fs::File::create(dir.join("tether.log")));
+    let path = dir.join("tether.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join("tether.old.log"));
+    }
+    let file = std::fs::create_dir_all(dir).and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(&path));
     match file {
         Ok(f) => {
             let _ = LOG_PATH.set(dir.join("tether.log"));
@@ -456,7 +467,7 @@ fn main() {
     }
     let exe = std::env::current_exe().expect("current exe");
     let cfg = AgentConfig::desktop(Some((exe, vec!["--viewer".into()]))).expect("config folder");
-    init_logging(&cfg.config_dir);
+    let log_dir = cfg.config_dir.clone();
     let start_hidden = args.iter().any(|a| a == "--minimized");
 
     tauri::Builder::default()
@@ -466,6 +477,9 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .setup(move |app| {
+            // Only now: a second launch exits in the single-instance plugin
+            // before this, so it can't disturb the running copy's log.
+            init_logging(&log_dir);
             let agent = tauri::async_runtime::block_on(Agent::start(cfg))?;
             app.manage(agent.clone());
 
@@ -544,6 +558,7 @@ fn main() {
             close_pairing,
             pair,
             connect,
+            reconnect,
             unpair,
             set_permissions,
             send_files,

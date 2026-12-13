@@ -223,6 +223,37 @@ fn config(bitrate: u32, fps: f32) -> EncoderConfig {
         .enable_skip_frame(true)
 }
 
+/// Quantizer range. Left unset, OpenH264's screen-content mode clamps it to
+/// 26–35, so no amount of bitrate can make text sharper than QP 26; with
+/// this range the bitrate decides.
+const MIN_QP: i32 = 10;
+const MAX_QP: i32 = 42;
+
+/// A ready encoder with our QP range.
+fn build_encoder(width: u32, height: u32, bitrate: u32, fps: f32) -> Result<Encoder> {
+    let mut enc = Encoder::with_api_config(OpenH264API::from_source(), config(bitrate, fps))?;
+    // The crate sets OpenH264 up on the first frame, so encode a blank one
+    // (and throw it away) before adjusting parameters it doesn't expose.
+    enc.encode(&color::I420::new(width as usize, height as usize))?;
+    // SAFETY: Get/SetOption with SVC_ENCODE_PARAM_EXT read and write an
+    // SEncParamExt that only needs to live for the call.
+    unsafe {
+        let api = enc.raw_api();
+        let mut p = openh264_sys2::SEncParamExt::default();
+        if api.get_option(openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&mut p as *mut openh264_sys2::SEncParamExt).cast()) == 0 {
+            p.iMinQp = MIN_QP;
+            p.iMaxQp = MAX_QP;
+            let rc = api.set_option(openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&mut p as *mut openh264_sys2::SEncParamExt).cast());
+            if rc != 0 {
+                tracing::warn!("could not set the video quality range (OpenH264 error {rc})");
+            }
+        }
+    }
+    // The first real frame must be a keyframe.
+    enc.force_intra_frame();
+    Ok(enc)
+}
+
 impl H264Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
         if width % 2 != 0 || height % 2 != 0 || width == 0 || height == 0 {
@@ -230,7 +261,7 @@ impl H264Encoder {
         }
         let fps = fps as f32;
         Ok(Self {
-            enc: Encoder::with_api_config(OpenH264API::from_source(), config(bitrate_bps, fps))?,
+            enc: build_encoder(width, height, bitrate_bps, fps)?,
             width,
             height,
             fps,
@@ -250,7 +281,7 @@ impl VideoEncoder for H264Encoder {
         if self.rebuild {
             // OpenH264's safe API has no runtime bitrate setter; a new
             // encoder starts with a keyframe, which is what we want anyway.
-            self.enc = Encoder::with_api_config(OpenH264API::from_source(), config(self.bitrate, self.fps))?;
+            self.enc = build_encoder(self.width, self.height, self.bitrate, self.fps)?;
             self.rebuild = false;
             self.started = false;
         }
@@ -431,6 +462,35 @@ mod tests {
     }
 
     #[test]
+    fn still_screen_sharpens_faster_with_more_bitrate() {
+        // The host keeps re-encoding a still screen; each pass adds detail,
+        // and a higher bitrate adds it faster.
+        let (w, h) = (640, 360);
+        let img = text_image(w, h);
+        let mut curves = Vec::new();
+        for mbps in [2, 25] {
+            let mut enc = H264Encoder::new(w, h, 30, mbps * 1_000_000).unwrap();
+            let mut dec = H264Decoder::new().unwrap();
+            let mut curve = Vec::new();
+            let mut last = 0.0;
+            for _ in 0..30 {
+                if let Some(f) = enc.encode(&img).unwrap() {
+                    if let Some(d) = dec.decode(&f.data).unwrap() {
+                        last = psnr(&img, &d);
+                    }
+                }
+                curve.push(last);
+            }
+            eprintln!("{mbps} Mbit/s: first {:.1}, after 5 {:.1}, after 30 {:.1} dB", curve[0], curve[4], curve[29]);
+            curves.push(curve);
+        }
+        let (slow, fast) = (&curves[0], &curves[1]);
+        assert!(fast[29] > fast[0] + 5.0, "{fast:?}");
+        assert!(fast[29] > 40.0, "{fast:?}");
+        assert!(fast[4] > slow[4] + 2.0, "slow {slow:?} fast {fast:?}");
+    }
+
+    #[test]
     fn text_survives_encoding() {
         let (w, h) = (640, 360);
         let img = text_image(w, h);
@@ -493,4 +553,5 @@ mod tests {
         assert!(H264Encoder::new(101, 100, 30, 1_000_000).is_err());
     }
 }
+
 

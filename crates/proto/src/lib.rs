@@ -125,6 +125,7 @@ pub struct DeviceInfo {
 pub struct DisplayInfo {
     pub id: u32,
     pub name: String,
+    /// Size in real pixels (not macOS points).
     pub width: u32,
     pub height: u32,
     pub primary: bool,

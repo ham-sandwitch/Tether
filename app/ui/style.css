@@ -136,3 +136,5 @@ dialog label.check input { width: auto; margin: 0; flex: none; }
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
   background: var(--text); color: var(--bg); padding: 9px 14px; border-radius: 9px; max-width: 80vw; z-index: 10;
 }
+.card .offline { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 2px; padding: 8px 10px; border-radius: 8px; background: var(--line); }
+.card .offline .row { gap: 6px; }

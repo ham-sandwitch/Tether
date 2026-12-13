@@ -6,7 +6,7 @@ const invoke = T.core.invoke;
 const $ = (s, el = document) => el.querySelector(s);
 
 const OS_NAMES = { Windows: "Windows", MacOs: "macOS", Linux: "Linux", Other: "" };
-const state = { peers: [], settings: null, transfers: new Map(), hosting: new Map(), pending: new Map(), testing: new Set() };
+const state = { peers: [], settings: null, transfers: new Map(), hosting: new Map(), pending: new Map(), testing: new Set(), reconnecting: new Set() };
 
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -172,6 +172,14 @@ function peerCard(p) {
     actions.append(h("button", { onclick: () => call("wake", { peerId: p.id }, `Wake signal sent to ${p.name}`) }, "Wake"));
   }
 
+  // Offline: say why (when known) and offer ways back.
+  const offline = online ? null : h("div", { class: "offline" },
+    h("div", { class: "small muted" }, p.last_error ? `Last attempt: ${p.last_error}` : "Not connected. Tether keeps trying every few seconds."),
+    h("div", { class: "row" },
+      h("button", { class: "small", disabled: state.reconnecting.has(p.id), onclick: () => reconnect(p) },
+        state.reconnecting.has(p.id) ? "Connecting…" : "Reconnect"),
+      h("button", { class: "small ghost", onclick: () => openManual(p.last_addr) }, "Connect by address…")));
+
   const screen = h("div", { class: "toggles" },
     remoteSelect(p),
     qualitySelect(p),
@@ -203,6 +211,7 @@ function peerCard(p) {
           [OS_NAMES[p.os], p.kvm_active ? "Keyboard & mouse linked" : online ? "Connected" : "Offline"].filter(Boolean).join(" · ")))),
     status ? h("div", { class: "status" }, status) : null,
     actions,
+    offline,
     screen,
     more);
   return card;
@@ -234,8 +243,21 @@ async function confirmAction(p, action) {
   }
 }
 
+async function reconnect(p) {
+  state.reconnecting.add(p.id);
+  renderPeers();
+  try {
+    await invoke("reconnect", { peerId: p.id });
+  } catch (e) {
+    toast(`Couldn't reach ${p.name}: ${e}`, 6000);
+  } finally {
+    state.reconnecting.delete(p.id);
+    refresh();
+  }
+}
+
 async function unpair(p) {
-  if (confirm(`Unpair ${p.name}? You'll need a new pairing code to connect again.`)) {
+  if (confirm(`Unpair ${p.name}? It will show up under Nearby, where you can pair it again with a new code.`)) {
     await call("unpair", { peerId: p.id });
     refresh();
   }
@@ -291,9 +313,13 @@ $("#code-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("#btn-manual").addEventListener("click", () => {
+function openManual(addr) {
   $("#manual-error").textContent = "";
+  if (addr) $("#manual-addr").value = addr;
   $("#dlg-manual").showModal();
+}
+$("#btn-manual").addEventListener("click", () => {
+  openManual();
 });
 $("#manual-cancel").addEventListener("click", () => $("#dlg-manual").close());
 $("#manual-form").addEventListener("submit", async (e) => {

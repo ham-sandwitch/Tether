@@ -328,3 +328,88 @@ async fn speed_test_measures_and_is_remembered() {
     // A second test right after works too (the responder is free again).
     a.speed_test(&idb).await.unwrap();
 }
+
+/// Both devices connect to each other at the same moment (e.g. both just
+/// restarted). They must settle on one connection, not drop both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_connects_settle_on_one_connection() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let start = |dir: PathBuf| {
+        let fakes = &fakes;
+        async move {
+            Agent::start(AgentConfig {
+                config_dir: dir,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                discovery: None,
+                viewer_command: None,
+                backends: backends(fakes),
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let mut a = start(da.path().to_path_buf()).await;
+    let mut b = start(db.path().to_path_buf()).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("paired", || online(&a, &idb) && online(&b, &ida)).await;
+    for round in 0..8 {
+        a.shutdown().await;
+        b.shutdown().await;
+        a = start(da.path().to_path_buf()).await;
+        b = start(db.path().to_path_buf()).await;
+        let (aa, ba) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let (ra, rb) = tokio::join!(a.connect(ba), b.connect(aa));
+        let _ = (ra, rb);
+        let t = std::time::Instant::now();
+        wait_for(&format!("round {round}: both online"), || online(&a, &idb) && online(&b, &ida)).await;
+        // Well before the 10 s reconnect timer could have rescued it.
+        assert!(t.elapsed() < Duration::from_secs(3), "round {round}: took {:?}", t.elapsed());
+        // And they stay online (nothing closes the surviving connection).
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(online(&a, &idb) && online(&b, &ida), "round {round}: dropped after settling");
+    }
+}
+
+/// An offline device shows why it couldn't be reached, and Reconnect brings
+/// it back as soon as it's there again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_peers_explain_and_reconnect() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let b = agent(db.path(), &fakes).await;
+    let b_addr = b.local_addr().unwrap();
+    let code = b.open_pairing();
+    a.pair(&b_addr.to_string(), &code).await.unwrap();
+    let idb = b.device_id();
+    wait_for("connection", || online(&a, &idb)).await;
+    let view = |a: &Agent| a.peers().into_iter().find(|p| p.id == idb).unwrap();
+    assert_eq!(view(&a).last_addr.as_deref(), Some(b_addr.to_string().as_str()));
+    assert!(view(&a).last_error.is_none());
+
+    b.shutdown().await;
+    wait_for("disconnect", || !online(&a, &idb)).await;
+    assert!(a.reconnect(&idb).await.is_err());
+    assert!(view(&a).last_error.is_some(), "{:?}", view(&a));
+
+    // Back on a new address: connecting there clears the error, and
+    // Reconnect now has a working address.
+    let b2 = Agent::start(AgentConfig {
+        config_dir: db.path().to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        discovery: None,
+        viewer_command: None,
+        backends: backends(&fakes),
+    })
+    .await
+    .unwrap();
+    a.connect(b2.local_addr().unwrap()).await.unwrap();
+    wait_for("reconnect", || online(&a, &idb)).await;
+    assert!(view(&a).last_error.is_none());
+    assert_eq!(view(&a).last_addr, Some(b2.local_addr().unwrap().to_string()));
+    a.reconnect(&idb).await.unwrap();
+    drop(b2);
+}

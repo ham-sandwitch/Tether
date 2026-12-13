@@ -103,11 +103,18 @@ mod imp {
 
     fn describe(m: &Monitor) -> Result<(DisplayInfo, DisplayGeometry)> {
         let geo = DisplayGeometry { x: m.x()?, y: m.y()?, width: m.width()?, height: m.height()? };
+        // The size in real pixels: macOS reports points, which are half the
+        // pixels on a Retina screen. (Windows already reports pixels.) A
+        // viewer asks for video this size, so a Retina Mac gets full detail.
+        #[cfg(target_os = "macos")]
+        let scale = m.scale_factor().unwrap_or(1.0).max(1.0) as f64;
+        #[cfg(not(target_os = "macos"))]
+        let scale = 1.0f64;
         let info = DisplayInfo {
             id: m.id()?,
             name: m.friendly_name().or_else(|_| m.name()).unwrap_or_default(),
-            width: geo.width,
-            height: geo.height,
+            width: (geo.width as f64 * scale).round() as u32,
+            height: (geo.height as f64 * scale).round() as u32,
             primary: m.is_primary().unwrap_or(false),
         };
         Ok((info, geo))

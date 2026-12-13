@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tether_capture::DisplayGeometry;
-use tether_codec::{default_bitrate, fit_size, H264Encoder, Scaler, VideoEncoder};
+use tether_codec::{default_bitrate, fit_size, H264Encoder, RgbaImage, Scaler, VideoEncoder};
 use tether_net::RemotePolicy;
 use tether_proto::{chunk_frame, read_frame, write_frame, Control, FrameAssembler, InputEvent, VideoChunk};
 use tether_viewer::{FromViewer, ToViewer};
@@ -369,7 +369,7 @@ fn host_loop(
             break;
         }
     }
-    let mut frame = frame.context("the screen produced no frames (is screen recording allowed?)")?;
+    let frame = frame.context("the screen produced no frames (is screen recording allowed?)")?;
     let (w, h) = fit_size(frame.width, frame.height, max_w, max_h);
     // The viewer's limit (from its quality setting or speed test), else a
     // generous default for the resolution. Start at half and climb.
@@ -398,20 +398,38 @@ fn host_loop(
     let mut n: u32 = 0;
     let mut fresh = true;
     let mut warned = false;
+    // After the screen changes, keep re-encoding the still image for up to
+    // 2 s: each pass adds detail (how much depends on the bitrate) until the
+    // encoder has nothing left to add.
+    let refine_frames = fps * 2;
+    let mut refine_left = 0u32;
+    let mut tiny = 0u32;
+    let mut img = scaled_frame(&mut scaler, &frame, w, h);
     while !stop.load(Ordering::SeqCst) {
-        if fresh || keyframe.load(Ordering::SeqCst) {
+        let forced = keyframe.load(Ordering::SeqCst);
+        if fresh || forced || refine_left > 0 {
             if keyframe.swap(false, Ordering::SeqCst) {
                 enc.request_keyframe();
             }
             enc.set_bitrate(bitrate.load(Ordering::SeqCst));
-            let scaled;
-            let img = if (frame.width, frame.height) == (w, h) {
-                &frame
-            } else {
-                scaled = scaler.resize(&frame, w, h);
-                &scaled
-            };
-            if let Some(out) = enc.encode(img)? {
+            if fresh {
+                refine_left = refine_frames;
+                tiny = 0;
+            } else if !forced {
+                refine_left -= 1;
+            }
+            let out = enc.encode(&img)?;
+            if !fresh && !forced {
+                // Nothing (or almost nothing) left to add: the image is as
+                // sharp as it will get.
+                if out.as_ref().map_or(true, |o| o.data.len() < 600) {
+                    tiny += 1;
+                    if tiny >= 3 {
+                        refine_left = 0;
+                    }
+                }
+            }
+            if let Some(out) = out {
                 n = n.wrapping_add(1);
                 for c in chunk_frame(session_id, n, out.keyframe, &out.data) {
                     let bytes = bytes::Bytes::from(tether_proto::encode(&c)?);
@@ -427,15 +445,24 @@ fn host_loop(
                 }
             }
         }
-        match source.next_frame(Duration::from_millis(100))? {
+        let wait = if refine_left > 0 { 1000 / fps.max(1) } else { 100 };
+        match source.next_frame(Duration::from_millis(wait as u64))? {
             Some(f) => {
-                frame = f;
+                img = scaled_frame(&mut scaler, &f, w, h);
                 fresh = true;
             }
             None => fresh = false,
         }
     }
     Ok(())
+}
+
+fn scaled_frame(scaler: &mut Scaler, frame: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    if (frame.width, frame.height) == (w, h) {
+        frame.clone()
+    } else {
+        scaler.resize(frame, w, h)
+    }
 }
 
 pub fn on_keyframe_request(s: &PeerSession) {

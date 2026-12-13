@@ -11,7 +11,7 @@ Tether links your Windows and Mac computers on the same network:
 
 Each feature can be turned on or off separately for each paired device. Remote control asks first by default. To skip the question for a device you trust, tick **Always allow … without asking** in the request, or set **May view & control this computer** to **Always allow** on its card.
 
-**Screen quality.** Each device card has a **Screen quality** choice (Auto, or a fixed 4/10/25/50 Mbit/s) and a **Test speed** button that measures the connection both ways. In Auto, Tether uses 60% of the measured speed (up to 50 Mbit/s) as the ceiling and runs a quick test the first time you view a device. The host starts at half the ceiling and adapts to lost frames as it goes. Both computers need Tether 0.1.2 or later.
+**Screen quality.** Each device card has a **Screen quality** choice (Auto, or a fixed 4/10/25/50 Mbit/s) and a **Test speed** button that measures the connection both ways. In Auto, Tether uses 60% of the measured speed (up to 50 Mbit/s) as the ceiling and runs a quick test the first time you view a device. The host starts at half the ceiling and adapts to lost frames as it goes. When the screen stops changing, the host keeps re-encoding it for up to 2 seconds so a still screen sharpens fully; a higher limit sharpens it faster and keeps it sharper while things move. On a Retina Mac the viewer asks for video at the screen's real pixel size. Both computers need Tether 0.1.2 or later.
 
 ## How it works
 
@@ -90,7 +90,11 @@ cargo run --bin tetherd -- --config /tmp/tether-a
 
 The Settings tab shows what's missing and opens the right System Settings page.
 
-**macOS: the switch is on but Tether is still refused.** macOS ties Screen Recording and Accessibility to the exact app build. Tether's builds are not signed with an Apple certificate, so after an update the switch in System Settings can belong to the old version. In Tether's **Settings**, click **Fix** next to the permission: Tether clears the old entry and asks again. Switch Tether on in the list that opens, then click **Restart Tether**. This is needed after each update until the builds are signed.
+**macOS: the switch is on but Tether is still refused.** macOS ties Screen Recording and Accessibility to the app's code signature. In Tether's **Settings**, click **Fix** next to the permission: Tether clears the old entry and asks again. Switch Tether on in the list that opens, then click **Restart Tether**.
+
+CI signs the Mac app with a self-signed certificate from the repository secrets `MACOS_CERTIFICATE` (the `.p12`, base64) and `MACOS_CERTIFICATE_PASSWORD`. Because every build carries the same certificate, macOS keeps the permissions across updates (one **Fix** is needed when moving from an earlier build). Without the secrets the app is signed ad hoc, and macOS asks again after every update. The certificate isn't from Apple, so Gatekeeper still needs right-click › Open the first time.
+
+**A device shows Offline.** Tether retries every 10 seconds. The device's card shows why the last attempt failed, with **Reconnect** and **Connect by address…** (prefilled with its last address). **Unpair** (under *What else this device may do*) moves it back to Nearby to pair again. The log (**Settings → Show log file**) is kept across restarts.
 
 Devices find each other with mDNS (`_tether._udp`) and, because routers and OS mDNS services sometimes get in the way, also with a UDP broadcast beacon on port 47801. If neither works, **Connect by address** pairs with a typed IP address. The app writes a log to `tether.log` in its config folder (**Settings → Show log file**).
 
@@ -104,5 +108,5 @@ Devices find each other with mDNS (`_tether._udp`) and, because routers and OS m
 - **Shared keyboard and mouse.** Only one linked device at a time. The return hotkey is Ctrl+Alt+Esc. Multiple displays are treated as one bounding rectangle.
 - **No audio, and no clipboard file copying.** Remote desktop has no audio. Use file transfer for copying files.
 - **LAN only.** There is no internet relay yet (see "Internet access later" above).
-- **Unsigned builds.** macOS Gatekeeper needs right-click › Open the first time, and macOS forgets privacy permissions when an unsigned app changes. Windows SmartScreen also shows a warning. Signing needs an Apple Developer ID and a Windows code-signing certificate.
+- **No Apple or Microsoft signature.** The Mac app is signed with Tether's own certificate (see above), not an Apple Developer ID, so Gatekeeper needs right-click › Open the first time. Windows SmartScreen also shows a warning. Removing those warnings needs an Apple Developer ID (and notarization) and a Windows code-signing certificate.
 - **Key storage.** The device key is stored in the app's config folder (only your user account can read it), not in the OS keychain.

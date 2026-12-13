@@ -8,6 +8,10 @@
   <array>
     <string>_tether._udp</string>
   </array>
+  <!-- Tether keeps connections open in the background; App Nap would
+       throttle its timers until the connections time out. -->
+  <key>NSAppSleepDisabled</key>
+  <true/>
   <key>LSUIElement</key>
   <false/>
 </dict>
