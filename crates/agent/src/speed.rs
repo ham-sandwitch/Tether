@@ -24,14 +24,13 @@ fn mbps(r: SpeedTestResult) -> f64 {
     r.bytes as f64 * 8.0 / r.micros as f64
 }
 
-/// Send filler for `millis`, then finish the stream.
+/// Send filler for `millis`. The caller finishes the stream.
 async fn send_filler(send: &mut quinn::SendStream, millis: u32) -> Result<()> {
     let buf = bytes::Bytes::from(vec![0u8; CHUNK]);
     let end = Instant::now() + Duration::from_millis(millis as u64);
     while Instant::now() < end {
         send.write_chunk(buf.clone()).await?;
     }
-    send.finish()?;
     Ok(())
 }
 
@@ -62,6 +61,7 @@ async fn one_way(s: &PeerSession, direction: SpeedDirection, millis: u32) -> Res
     let result = match direction {
         SpeedDirection::ToResponder => {
             send_filler(&mut send, millis).await?;
+            send.finish()?;
             read_frame::<_, SpeedTestResult>(&mut recv).await?.context("no speed test result")?
         }
         SpeedDirection::FromResponder => receive_filler(&mut recv, millis).await?,
@@ -91,18 +91,19 @@ pub async fn respond(s: &PeerSession, mut send: quinn::SendStream, mut recv: qui
             SpeedDirection::ToResponder => {
                 let result = receive_filler(&mut recv, millis).await?;
                 write_frame(&mut send, &result).await?;
-                send.finish()?;
-                // Let the result reach the other side before the stream drops.
-                let _ = send.stopped().await;
             }
-            SpeedDirection::FromResponder => {
-                send_filler(&mut send, millis).await?;
-                let _ = send.stopped().await;
-            }
+            SpeedDirection::FromResponder => send_filler(&mut send, millis).await?,
         }
+        send.finish()?;
         anyhow::Ok(())
     }
     .await;
+    // Free for the next test before waiting on the network: the other side
+    // may start one the moment it has our last byte.
     s.speed_busy.store(false, Ordering::SeqCst);
+    // Let what we sent reach the other side before the stream drops.
+    if r.is_ok() {
+        let _ = send.stopped().await;
+    }
     r
 }
