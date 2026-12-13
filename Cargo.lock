@@ -5771,7 +5771,7 @@ dependencies = [
 
 [[package]]
 name = "tether-agent"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5800,7 +5800,7 @@ dependencies = [
 
 [[package]]
 name = "tether-app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "serde",
@@ -5823,7 +5823,7 @@ dependencies = [
 
 [[package]]
 name = "tether-capture"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "tether-codec",
@@ -5834,7 +5834,7 @@ dependencies = [
 
 [[package]]
 name = "tether-clipboard"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5845,7 +5845,7 @@ dependencies = [
 
 [[package]]
 name = "tether-codec"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "fast_image_resize",
@@ -5856,7 +5856,7 @@ dependencies = [
 
 [[package]]
 name = "tether-files"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "sha2 0.10.9",
@@ -5868,7 +5868,7 @@ dependencies = [
 
 [[package]]
 name = "tether-input"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -5881,7 +5881,7 @@ dependencies = [
 
 [[package]]
 name = "tether-kvm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -5894,7 +5894,7 @@ dependencies = [
 
 [[package]]
 name = "tether-net"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "directories",
@@ -5921,7 +5921,7 @@ dependencies = [
 
 [[package]]
 name = "tether-notify"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "notify-rust",
@@ -5934,7 +5934,7 @@ dependencies = [
 
 [[package]]
 name = "tether-proto"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "postcard",
  "serde",
@@ -5944,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "tether-system"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "mac_address",
@@ -5955,7 +5955,7 @@ dependencies = [
 
 [[package]]
 name = "tether-viewer"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "postcard",
