@@ -568,9 +568,7 @@ fn host_loop(
                     enc = StripedEncoder::new(w, h, fps, bitrate.load(Ordering::SeqCst))?;
                     (img, raw) = scaled_frame(&mut scaler, f, w, h);
                     fresh = true;
-                    if lid.virtual_id().is_some_and(|v| v != id) {
-                        lid.home_shown();
-                    }
+                    lid.shown(id);
                 }
                 Err(e) => tracing::warn!("could not switch to display {id}: {e:#}"),
             }

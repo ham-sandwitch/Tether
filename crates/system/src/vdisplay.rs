@@ -104,6 +104,10 @@ mod imp {
         fn CGConfigureDisplayWithDisplayMode(config: *mut c_void, display: u32, mode: *const c_void, options: *const c_void) -> i32;
         fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
         fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+        fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayIsBuiltin(display: u32) -> u32;
+        fn CGDisplayMirrorsDisplay(display: u32) -> u32;
+        fn CGConfigureDisplayMirrorOfDisplay(config: *mut c_void, display: u32, master: u32) -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -198,6 +202,37 @@ mod imp {
         false
     }
 
+    /// Make the built-in screen mirror `master`, so the whole desktop is on
+    /// the virtual screen at its size instead of beside it as an extended
+    /// one. For this app only: macOS undoes it when Tether quits, and it
+    /// ends when the virtual screen is removed.
+    fn mirror_builtin_onto(master: u32) {
+        unsafe {
+            let mut ids = [0u32; 16];
+            let mut n = 0u32;
+            if CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) != 0 {
+                return;
+            }
+            for &id in &ids[..n as usize] {
+                if id == master || CGDisplayIsBuiltin(id) == 0 || CGDisplayMirrorsDisplay(id) == master {
+                    continue;
+                }
+                let mut config = std::ptr::null_mut();
+                if CGBeginDisplayConfiguration(&mut config) != 0 {
+                    continue;
+                }
+                if CGConfigureDisplayMirrorOfDisplay(config, id, master) == 0 {
+                    const FOR_APP_ONLY: u32 = 0;
+                    let rc = CGCompleteDisplayConfiguration(config, FOR_APP_ONLY);
+                    tracing::info!(builtin = id, master, rc, "built-in screen now mirrors the virtual one");
+                } else {
+                    CGCancelDisplayConfiguration(config);
+                    tracing::warn!(builtin = id, "could not mirror the built-in screen");
+                }
+            }
+        }
+    }
+
     impl Display {
         pub fn create(width: u32, height: u32) -> Result<Self> {
             autoreleasepool(|_| unsafe {
@@ -224,6 +259,11 @@ mod imp {
                 }
                 let mut d = Display { obj, id, size: (0, 0) };
                 d.resize(width, height)?;
+                mirror_builtin_onto(id);
+                // Mirroring can bring the built-in screen's size along.
+                if !switch_mode(id, width, height) {
+                    tracing::warn!("virtual screen lost its {width}x{height} size when mirrored");
+                }
                 tracing::info!(id, width, height, "virtual screen created");
                 Ok(d)
             })

@@ -85,8 +85,7 @@ pub async fn release(inner: &Arc<Inner>) {
 pub enum Change {
     /// Show this screen (newly made, or resized and needing a fresh capture).
     Show(u32),
-    /// The lid opened: go back to the built-in screen, then call
-    /// [`LidScreen::home_shown`].
+    /// The lid opened: the virtual screen is gone, go back to a real one.
     Home,
 }
 
@@ -188,6 +187,10 @@ impl LidScreen {
             }
             (false, true) => {
                 tracing::info!("lid opened: back to the built-in screen");
+                // Removing the virtual screen ends the mirroring first, so
+                // the built-in one can be captured again.
+                self.display = None;
+                self.pending = None;
                 self.going_home = true;
                 Some(Change::Home)
             }
@@ -203,11 +206,11 @@ impl LidScreen {
         real.iter().find(|d| d.primary).or(real.first()).map(|d| d.id)
     }
 
-    /// The built-in screen is showing again: remove the virtual one.
-    pub fn home_shown(&mut self) {
-        self.going_home = false;
-        self.pending = None;
-        self.display = None;
+    /// The hosting loop now shows screen `id`.
+    pub fn shown(&mut self, id: u32) {
+        if self.virtual_id() != Some(id) {
+            self.going_home = false;
+        }
     }
 
     pub fn enabled(&self) -> bool {
