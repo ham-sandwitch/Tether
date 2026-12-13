@@ -4,6 +4,17 @@ Each release's notes are taken from its section here and shown on the
 release page and in Tether's update banner. Write them for the person using
 Tether: what they'll notice, and anything they need to do.
 
+## Unreleased
+
+- Faster screen sharing: Tether now encodes on the computer's hardware video encoder (on a Mac, and on Windows PCs with NVIDIA, Intel or AMD graphics), and a Mac viewer decodes on it too. Computers without one keep using the previous encoder.
+- Smoother viewing on Wi-Fi: a lost network packet is now usually rebuilt instead of costing a full refresh of the picture.
+- Sound: while you view the other computer, you hear what it plays (on a Mac, macOS 14.6 or later; it asks for System Audio Recording the first time). Turn it off in Settings.
+- Shared keyboard and mouse: Ctrl+Alt+L locks the pointer to this computer, Ctrl+Alt+F2 jumps across and Ctrl+Alt+F1 comes back. Settings can require Shift or Ctrl to cross, keep the corners from crossing, and stop crossing while a full-screen app is in front. You can also run a command when the other computer takes over and when it hands back.
+- The screen stays on while it is being viewed or controlled from the other computer.
+- Device cards have play/pause, skip and volume buttons for the other computer, and a box to open a link in its browser or put text on its clipboard.
+- Privacy mode: "Cover its screen while I view it" blacks out a Windows PC's own monitors while you view it.
+- "Record what I view" saves each viewing session as an MP4 in Recordings in the downloads folder.
+
 ## 0.1.8
 
 Update both computers: 0.1.8 can't connect to 0.1.7 or older.
