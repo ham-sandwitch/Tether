@@ -19,6 +19,8 @@ struct Fakes {
     clip_files: Arc<Mutex<Option<Vec<PathBuf>>>>,
     injected: Arc<Mutex<Vec<InputEvent>>>,
     actions: Arc<Mutex<Vec<SystemAction>>>,
+    /// Pretend input can't be injected (macOS without Accessibility).
+    no_inject: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct SharedClipboard(Arc<Mutex<Option<ClipboardContent>>>, Arc<Mutex<Option<Vec<PathBuf>>>>);
@@ -52,6 +54,7 @@ impl InputInjector for SharedInjector {
 fn backends(f: &Fakes) -> Backends {
     let (cb, inj, act) = (f.clipboard.clone(), f.injected.clone(), f.actions.clone());
     let files = f.clip_files.clone();
+    let no_inject = f.no_inject.clone();
     Backends {
         clipboard: Some(Arc::new(move || Ok(Box::new(SharedClipboard(cb.clone(), files.clone())) as Box<dyn ClipboardBackend>))),
         injector: Arc::new(move || Ok(Box::new(SharedInjector(inj.clone())) as Box<dyn InputInjector>)),
@@ -69,6 +72,7 @@ fn backends(f: &Fakes) -> Backends {
             Ok(())
         }),
         kvm_hook: false,
+        can_inject: Arc::new(move || !no_inject.load(std::sync::atomic::Ordering::SeqCst)),
     }
 }
 
@@ -551,4 +555,29 @@ async fn files_dragged_across_land_in_downloads_and_are_shown() {
     a.drag_files_to(&idb, vec![src.join("Report/draft.docx")]);
     let e = next_event(&mut a_events, |e| matches!(e, AgentEvent::Error { .. })).await;
     assert!(format!("{e:?}").contains("turned off"), "{e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn viewer_is_told_when_the_host_cannot_be_controlled() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (fa, fb) = (Fakes::default(), Fakes::default());
+    fb.no_inject.store(true, std::sync::atomic::Ordering::SeqCst);
+    let a = agent(da.path(), &fa).await;
+    let b = agent(db.path(), &fb).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let (ida, idb) = (a.device_id(), b.device_id());
+    wait_for("connection", || online(&a, &idb) && online(&b, &ida)).await;
+    let mut perms = b.peers().into_iter().find(|p| p.id == ida).unwrap().permissions.unwrap();
+    perms.remote_control = RemotePolicy::AlwaysAllow;
+    b.set_permissions(&ida, perms).unwrap();
+
+    let (mut ev_a, mut ev_b) = (a.subscribe(), b.subscribe());
+    a.start_remote(&idb, None).await.unwrap();
+    // The viewer hears why its clicks do nothing; the host is told how to fix it.
+    let e = next_event(&mut ev_a, |e| matches!(e, AgentEvent::Error { .. })).await;
+    assert!(format!("{e:?}").contains("Accessibility"), "{e:?}");
+    let e = next_event(&mut ev_b, |e| matches!(e, AgentEvent::Error { .. })).await;
+    assert!(format!("{e:?}").contains("click Fix"), "{e:?}");
+    next_event(&mut ev_a, |e| matches!(e, AgentEvent::Viewing { active: false, .. })).await;
 }

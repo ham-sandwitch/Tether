@@ -26,7 +26,8 @@ fn main() -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(run(args))
 }
 
-/// Decodes `n` frames, sends one key press, then closes. Prints a summary.
+/// Decodes `n` frames, asks for a window half the size and waits for frames
+/// at that size, sends one key press, then closes. Prints a summary.
 fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
     use tether_codec::VideoDecoder;
     use tether_viewer::{read_msg, write_msg, FromViewer, ToViewer};
@@ -35,7 +36,16 @@ fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
     let mut dec = tether_codec::H264Decoder::new()?;
     let mut decoded = 0;
     let mut size = (0, 0);
-    while decoded < n {
+    let mut resized: Option<(u32, u32)> = None;
+    while decoded < n || resized.is_some_and(|r| size.0 > r.0 || size.1 > r.1) {
+        if decoded == n && resized.is_none() {
+            let r = (size.0 / 2, size.1 / 2);
+            write_msg(&mut s, &FromViewer::Resize { width: r.0, height: r.1 })?;
+            resized = Some(r);
+        }
+        if decoded > n + 300 {
+            anyhow::bail!("the host never streamed at the new window size");
+        }
         match read_msg::<_, ToViewer>(&mut s)? {
             Some(ToViewer::Frame { data, .. }) => {
                 // Like the real viewer: a frame that can't be decoded (one it
@@ -53,6 +63,7 @@ fn headless_viewer(addr: &str, token: &str, n: usize) -> Result<()> {
                 }
             }
             Some(ToViewer::Start { .. }) => {}
+            Some(ToViewer::Status(note)) => eprintln!("status: {note:?}"),
             Some(ToViewer::End { reason }) => anyhow::bail!("ended early: {reason}"),
             None => anyhow::bail!("agent closed"),
         }

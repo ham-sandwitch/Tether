@@ -117,8 +117,19 @@ const QUALITIES = [
   [4000, "Data saver · 4 Mbit/s"],
   [10000, "Balanced · 10 Mbit/s"],
   [25000, "High · 25 Mbit/s"],
-  [50000, "Maximum · 50 Mbit/s"],
+  [50000, "Very high · 50 Mbit/s"],
+  [100000, "Maximum · 100 Mbit/s (fast home network)"],
 ];
+
+function viewSizeSelect(peer) {
+  const sel = h("select", {},
+    h("option", { value: "Fit" }, "Fit to window"),
+    h("option", { value: "Actual" }, "Actual size (pixel for pixel)"));
+  sel.value = peer.permissions.view_size || "Fit";
+  sel.addEventListener("change", () => updatePerms(peer, { view_size: sel.value }));
+  return h("label", { title: "Actual size shows every pixel of the other screen as one pixel here. Push the pointer against the window's edge to scroll." },
+    "Screen size when I view it", sel);
+}
 
 function qualitySelect(peer) {
   const sel = h("select", {}, ...QUALITIES.map(([v, label]) => h("option", { value: String(v) }, label)));
@@ -330,6 +341,7 @@ function peerCard(p) {
   const screen = h("div", { class: "toggles" },
     remoteSelect(p),
     qualitySelect(p),
+    viewSizeSelect(p),
     h("div", { class: "row speed" },
       h("span", { class: "small muted grow" }, linkText(p)),
       h("button", { class: "small", disabled: !online || state.testing.has(p.id), onclick: () => runSpeedTest(p) }, "Test speed")));
@@ -564,6 +576,17 @@ function renderBanners() {
             : h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))),
       whatsNew(u)));
   }
+  if (state.os === "MacOs" && state.macAccess === false && state.peers.some((p) => p.paired)) {
+    box.append(h("div", { class: "banner info" },
+      h("span", { class: "grow" }, state.macAccessFixing
+        ? "Switch Tether on in the Accessibility list macOS opened (if it's already on, remove it with − and add it again). Other devices can then control this Mac."
+        : "Your other devices can see this Mac but can't control it: macOS needs Accessibility for Tether."),
+      h("button", { class: "small primary", onclick: async () => {
+        await call("fix_mac_permission", { kind: "accessibility" });
+        state.macAccessFixing = true;
+        renderBanners();
+      } }, state.macAccessFixing ? "Open again" : "Fix")));
+  }
   if (state.firewallOk === false && !state.firewallDismissed) {
     box.append(h("div", { class: "banner info" },
       h("span", {}, "Windows Firewall may block your other devices from finding this PC."),
@@ -715,6 +738,18 @@ async function allowFirewall() {
   renderBanners();
   renderPermissions();
 }
+
+// Accessibility on a Mac can be switched off at any time: keep checking.
+async function checkMacAccess() {
+  if (state.os !== "MacOs") return;
+  const s = await invoke("permission_status").catch(() => null);
+  if (!s) return;
+  const was = state.macAccess;
+  state.macAccess = !!s.accessibility;
+  if (state.macAccess) state.macAccessFixing = false;
+  if (was !== state.macAccess) renderBanners();
+}
+setInterval(checkMacAccess, 5000);
 
 async function checkFirewall() {
   state.firewallOk = await invoke("firewall_status").catch(() => null);
@@ -960,3 +995,4 @@ setInterval(maybeCheckForUpdate, 60 * 60 * 1000);
 refresh();
 renderTransfers();
 checkFirewall();
+setTimeout(checkMacAccess, 800);

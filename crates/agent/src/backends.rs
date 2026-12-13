@@ -29,6 +29,8 @@ pub struct Backends {
     pub system_action: Arc<dyn Fn(SystemAction) -> Result<()> + Send + Sync>,
     /// Install global input hooks for the shared keyboard/mouse.
     pub kvm_hook: bool,
+    /// Whether injected input reaches the OS (macOS: Accessibility allowed).
+    pub can_inject: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Backends {
@@ -49,6 +51,7 @@ impl Backends {
             }),
             system_action: Arc::new(tether_system::perform),
             kvm_hook: cfg!(any(target_os = "windows", target_os = "macos")),
+            can_inject: Arc::new(tether_input::has_permission),
         }
     }
 }

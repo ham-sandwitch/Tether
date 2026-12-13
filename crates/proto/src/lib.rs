@@ -11,7 +11,7 @@ pub mod input;
 pub use input::{InputEvent, Key, MouseButton, ShortcutMap, ShortcutMapper};
 
 /// Bumped on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// mDNS service type advertised by every device.
 pub const SERVICE_TYPE: &str = "_tether._udp.local.";
 /// ALPN used on the QUIC connection.
@@ -206,6 +206,11 @@ pub enum Control {
     RemoteDenied { reason: String },
     RemoteEnd { session: u32 },
     KeyframeRequest { session: u32 },
+    /// The viewer's window changed size: stream at no more than this.
+    RemoteResize { session: u32, max_width: u32, max_height: u32 },
+    /// From the host: why input from the viewer can't work right now (e.g.
+    /// macOS Accessibility isn't allowed), or `None` once it can.
+    RemoteStatus { session: u32, note: Option<String> },
     /// Viewer feedback used for adaptive bitrate.
     RemoteStats { session: u32, lost_frames: u32, rtt_ms: u32 },
 

@@ -259,6 +259,14 @@ fn execute(inner: &Inner, hook: Option<&tether_kvm::InputHook>, d: &mut Driving,
 // ----------------------------------------------------------- receiving side
 
 pub fn on_enter(inner: &Arc<Inner>, s: &Arc<PeerSession>, x: f64, y: f64, home: Vec<Frame>) {
+    if !(inner.backends.can_inject)() {
+        // macOS would silently drop everything: say why, and hand control back.
+        let me = inner.device_info().name;
+        let _ = s.send(Control::Error(format!("can't control {me} yet: on it, open Tether Settings and click Fix next to Accessibility")));
+        let _ = s.send(Control::KvmLeave { x, y });
+        inner.emit(AgentEvent::Error { message: crate::remote::accessibility_help(&s.name()) });
+        return;
+    }
     let mut r = Receiver::new(local_screens(inner));
     let (x, y) = r.on_enter(x, y, home.into_iter().map(Rect::from).collect());
     *inner.kvm.receiving.lock().unwrap() = Some((s.peer_id.clone(), r));

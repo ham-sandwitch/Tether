@@ -28,17 +28,19 @@ pub struct HostHandle {
     max_bitrate: u32,
     min_bitrate: u32,
     fps: u32,
+    /// The viewer's window changed: the most to stream at.
+    resize: Arc<Mutex<Option<(u32, u32)>>>,
 }
 
 /// What the viewer asks for: the user's quality choice for this device, or
-/// in Auto 60% of the measured speed from it (capped at 50 Mbit/s). 0 lets
+/// in Auto 60% of the measured speed from it (capped at 100 Mbit/s). 0 lets
 /// the host choose.
 pub fn target_kbps(quality_kbps: u32, link: Option<tether_net::LinkStats>) -> u32 {
     if quality_kbps > 0 {
         return quality_kbps;
     }
     match link {
-        Some(l) if l.down_mbps > 0.0 => ((l.down_mbps * 0.6 * 1000.0) as u32).clamp(2_000, 50_000),
+        Some(l) if l.down_mbps > 0.0 => ((l.down_mbps * 0.6 * 1000.0) as u32).clamp(2_000, 100_000),
         _ => 0,
     }
 }
@@ -46,6 +48,8 @@ pub fn target_kbps(quality_kbps: u32, link: Option<tether_net::LinkStats>) -> u3
 pub struct ViewHandle {
     session_id: Option<u32>,
     chunks: Option<mpsc::UnboundedSender<VideoChunk>>,
+    /// Notes from the host for the viewer window's title.
+    notes: Option<mpsc::UnboundedSender<Option<String>>>,
     stop: Arc<Notify>,
     reason: Arc<Mutex<Option<String>>>,
     /// Tell the host when we stop (false when the host ended it).
@@ -73,16 +77,21 @@ pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) ->
         *v = Some(ViewHandle {
             session_id: None,
             chunks: None,
+            notes: None,
             stop: Arc::new(Notify::new()),
             reason: Arc::new(Mutex::new(None)),
             notify_peer: Arc::new(AtomicBool::new(false)),
         });
     }
-    let (max_width, max_height) = (inner.backends.displays)()
-        .iter()
-        .map(|(d, _)| (d.width, d.height))
-        .max_by_key(|(w, h)| w * h)
-        .unwrap_or((1920, 1080));
+    let actual = inner.peer(peer_id).map(|p| p.permissions.view_size == tether_net::ViewSize::Actual).unwrap_or(false);
+    // Actual size: the host's own resolution (0 = no limit). Fit: this
+    // computer's biggest screen to start with; the window then asks for
+    // exactly its own size.
+    let (max_width, max_height) = if actual {
+        (0, 0)
+    } else {
+        (inner.backends.displays)().iter().map(|(d, _)| (d.width, d.height)).max_by_key(|(w, h)| w * h).unwrap_or((1920, 1080))
+    };
     inner.emit(AgentEvent::PeersChanged);
     // In Auto, measure the connection the first time (about 2 s).
     let peer = inner.peer(peer_id);
@@ -117,6 +126,7 @@ pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) ->
 
 pub fn on_accepted(inner: Arc<Inner>, s: Arc<PeerSession>, session_id: u32, width: u32, height: u32) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let (notes_tx, notes_rx) = mpsc::unbounded_channel();
     let (stop, reason, notify_peer) = {
         let mut v = s.view.lock().unwrap();
         let Some(h) = v.as_mut().filter(|h| h.session_id.is_none()) else {
@@ -126,10 +136,11 @@ pub fn on_accepted(inner: Arc<Inner>, s: Arc<PeerSession>, session_id: u32, widt
         };
         h.session_id = Some(session_id);
         h.chunks = Some(tx);
+        h.notes = Some(notes_tx);
         (h.stop.clone(), h.reason.clone(), h.notify_peer.clone())
     };
     tokio::spawn(async move {
-        let r = run_viewer(&inner, &s, session_id, width, height, rx, stop, reason.clone()).await;
+        let r = run_viewer(&inner, &s, session_id, width, height, rx, notes_rx, stop, reason.clone()).await;
         if let Err(e) = &r {
             tracing::warn!("viewer: {e:#}");
             reason.lock().unwrap().get_or_insert_with(|| e.to_string());
@@ -153,6 +164,7 @@ async fn run_viewer(
     width: u32,
     height: u32,
     mut chunks: mpsc::UnboundedReceiver<VideoChunk>,
+    mut notes: mpsc::UnboundedReceiver<Option<String>>,
     stop: Arc<Notify>,
     reason: Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
@@ -176,7 +188,8 @@ async fn run_viewer(
         _ => bail!("viewer failed to authenticate"),
     }
     let shortcuts = inner.shortcut_map(&s.peer_id);
-    write_frame(&mut wr, &ToViewer::Start { title: format!("{} — Tether", s.name()), width, height, shortcuts }).await?;
+    let actual_size = inner.permissions(&s.peer_id).view_size == tether_net::ViewSize::Actual;
+    write_frame(&mut wr, &ToViewer::Start { title: format!("{} — Tether", s.name()), width, height, shortcuts, actual_size }).await?;
     inner.emit(AgentEvent::Viewing { peer_id: s.peer_id.clone(), active: true, reason: None });
     inner.emit(AgentEvent::PeersChanged);
 
@@ -213,9 +226,17 @@ async fn run_viewer(
             m = from_rx.recv() => match m {
                 Some(FromViewer::Input(ev)) => s.send_input(ev),
                 Some(FromViewer::RequestKeyframe) => { let _ = s.send(Control::KeyframeRequest { session: session_id }); }
+                Some(FromViewer::Resize { width, height }) => {
+                    let _ = s.send(Control::RemoteResize { session: session_id, max_width: width, max_height: height });
+                }
                 Some(FromViewer::Hello { .. }) => {}
                 Some(FromViewer::Closed) | None => break true,
             },
+            Some(note) = notes.recv() => {
+                if write_frame(&mut wr, &ToViewer::Status(note)).await.is_err() {
+                    break true;
+                }
+            }
             _ = stop.notified() => break false,
             _ = stats.tick() => {
                 let lost = asm.lost - lost_at_stats;
@@ -235,6 +256,26 @@ async fn run_viewer(
     }
     let _ = child.start_kill();
     Ok(())
+}
+
+/// The host says whether our input can work (macOS Accessibility).
+pub fn on_status(inner: &Inner, s: &PeerSession, session: u32, note: Option<String>) {
+    let v = s.view.lock().unwrap();
+    if let Some(h) = v.as_ref().filter(|h| h.session_id == Some(session)) {
+        if let Some(tx) = &h.notes {
+            let _ = tx.send(note.clone());
+        }
+        if let Some(n) = note {
+            inner.emit(AgentEvent::Error { message: format!("{}: {n}", s.name()) });
+        }
+    }
+}
+
+/// The viewer's window changed size.
+pub fn on_resize(s: &PeerSession, session: u32, max_w: u32, max_h: u32) {
+    if let Some(h) = s.host.lock().unwrap().as_ref().filter(|h| h.session_id == session) {
+        *h.resize.lock().unwrap() = Some((max_w.clamp(64, 7680), max_h.clamp(64, 4320)));
+    }
 }
 
 pub fn on_video_chunk(s: &PeerSession, c: VideoChunk) {
@@ -317,8 +358,9 @@ pub fn on_request(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, 
             let _ = s.send(Control::RemoteDenied { reason: format!("{} declined the request", inner.device_info().name) });
             return;
         }
-        let max_w = if max_w == 0 { 1920 } else { max_w.min(7680) };
-        let max_h = if max_h == 0 { 1080 } else { max_h.min(4320) };
+        // 0: the viewer wants this screen's own resolution (actual size).
+        let max_w = if max_w == 0 { 7680 } else { max_w.min(7680) };
+        let max_h = if max_h == 0 { 4320 } else { max_h.min(4320) };
         start_hosting(inner, s, display, max_w, max_h, max_kbps);
     });
 }
@@ -374,13 +416,15 @@ fn host_loop(
     // The viewer's limit (from its quality setting or speed test), else a
     // generous default for the resolution. Start at half and climb.
     let target = if max_kbps > 0 { max_kbps.saturating_mul(1000) } else { default_bitrate(w, h, fps) * 2 };
-    let start = (target / 2).max(1_000_000).min(target);
+    // A quality the user picked starts there; Auto starts at half and climbs.
+    let start = if max_kbps > 0 { target } else { (target / 2).max(1_000_000).min(target) };
     tracing::info!("sharing {w}x{h} at {fps} fps, up to {} kbit/s", target / 1000);
     let mut enc = H264Encoder::new(w, h, fps, start)?;
     let mut scaler = Scaler::default();
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe = Arc::new(AtomicBool::new(false));
     let bitrate = Arc::new(AtomicU32::new(start));
+    let resize = Arc::new(Mutex::new(None));
     *s.host.lock().unwrap() = Some(HostHandle {
         session_id,
         geometry: source.geometry(),
@@ -390,6 +434,7 @@ fn host_loop(
         max_bitrate: target,
         min_bitrate: (target / 4).max(500_000).min(target),
         fps,
+        resize: resize.clone(),
     });
     s.send(Control::RemoteAccepted { session: session_id, width: w, height: h })?;
     inner.emit(AgentEvent::Hosting { peer_id: s.peer_id.clone(), name: s.name(), active: true });
@@ -404,8 +449,37 @@ fn host_loop(
     let refine_frames = fps * 2;
     let mut refine_left = 0u32;
     let mut tiny = 0u32;
+    let (mut w, mut h) = (w, h);
     let mut img = scaled_frame(&mut scaler, &frame, w, h);
+    let mut raw = frame;
+    // Tell the viewer when its input can't work here (and when it can again).
+    let mut input_ok: Option<bool> = None;
+    let mut input_checked = Instant::now() - Duration::from_secs(60);
     while !stop.load(Ordering::SeqCst) {
+        if input_checked.elapsed() >= Duration::from_secs(5) {
+            input_checked = Instant::now();
+            let ok = (inner.backends.can_inject)();
+            if input_ok != Some(ok) {
+                if !ok {
+                    inner.emit(AgentEvent::Error { message: accessibility_help(&s.name()) });
+                }
+                if !ok || input_ok.is_some() {
+                    let note = (!ok).then(|| format!("can't control {} yet: on it, open Tether Settings and click Fix next to Accessibility", inner.device_info().name));
+                    let _ = s.send(Control::RemoteStatus { session: session_id, note });
+                }
+                input_ok = Some(ok);
+            }
+        }
+        if let Some((mw, mh)) = resize.lock().unwrap().take() {
+            let (nw, nh) = fit_size(raw.width, raw.height, mw, mh);
+            if (nw, nh) != (w, h) {
+                tracing::info!("viewer window changed: now streaming {nw}x{nh}");
+                (w, h) = (nw, nh);
+                enc = H264Encoder::new(w, h, fps, bitrate.load(Ordering::SeqCst))?;
+                img = scaled_frame(&mut scaler, &raw, w, h);
+                fresh = true;
+            }
+        }
         let forced = keyframe.load(Ordering::SeqCst);
         if fresh || forced || refine_left > 0 {
             if keyframe.swap(false, Ordering::SeqCst) {
@@ -449,6 +523,7 @@ fn host_loop(
         match source.next_frame(Duration::from_millis(wait as u64))? {
             Some(f) => {
                 img = scaled_frame(&mut scaler, &f, w, h);
+                raw = f;
                 fresh = true;
             }
             None => fresh = false,
@@ -529,6 +604,11 @@ pub fn stop_hosting(inner: &Arc<Inner>, peer_id: &str, why: &str) {
     }
 }
 
+/// What to tell the person at a Mac that can't be controlled.
+pub fn accessibility_help(viewer: &str) -> String {
+    format!("{viewer} can see this screen but can't control it: macOS needs Accessibility for Tether. Open Settings here and click Fix next to Accessibility.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,7 +628,8 @@ mod tests {
     fn target_follows_quality_and_speed() {
         let link = |down| Some(tether_net::LinkStats { down_mbps: down, up_mbps: 0.0, rtt_ms: 1, tested_at: 0 });
         assert_eq!(target_kbps(10_000, link(900.0)), 10_000);
-        assert_eq!(target_kbps(0, link(900.0)), 50_000);
+        assert_eq!(target_kbps(0, link(900.0)), 100_000);
+        assert_eq!(target_kbps(0, link(100.0)), 60_000);
         assert_eq!(target_kbps(0, link(20.0)), 12_000);
         assert_eq!(target_kbps(0, link(1.0)), 2_000);
         assert_eq!(target_kbps(0, None), 0);

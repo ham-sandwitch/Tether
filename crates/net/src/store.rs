@@ -24,6 +24,16 @@ pub enum Shortcuts {
     AsIs,
 }
 
+/// How the peer's screen is shown when viewing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ViewSize {
+    /// Scaled to the window.
+    #[default]
+    Fit,
+    /// Pixel for pixel, scrolling when bigger than the window.
+    Actual,
+}
+
 /// The offset to add to the peer's pointer coordinates to place its screens
 /// among this computer's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -57,6 +67,9 @@ pub struct Permissions {
     /// When viewing *this peer's* screen: the most video bitrate to ask for,
     /// in kbit/s. 0 means automatic, from the last speed test.
     pub view_quality_kbps: u32,
+    /// When viewing *this peer's* screen: fit it to the window or show it
+    /// pixel for pixel.
+    pub view_size: ViewSize,
 }
 
 impl Default for Permissions {
@@ -74,6 +87,7 @@ impl Default for Permissions {
             kvm_edge: None,
             layout: None,
             view_quality_kbps: 0,
+            view_size: ViewSize::Fit,
         }
     }
 }
