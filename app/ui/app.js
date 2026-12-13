@@ -651,10 +651,10 @@ async function checkForUpdate(manual) {
   if (manual) status.textContent = "Checking…";
   try {
     const current = await T.app.getVersion();
-    const r = await fetch(RELEASES_API, { headers: { Accept: "application/vnd.github+json" } });
+    const r = await fetch(RELEASES_API, { cache: "no-store", headers: { Accept: "application/vnd.github+json" } });
     localStorage.setItem("lastUpdateCheck", String(Date.now()));
     if (r.status === 404) {
-      status.textContent = `You have ${current}. No releases have been published yet.`;
+      status.textContent = `You have ${current}. GitHub shows no releases here (is the repository private?).`;
       return;
     }
     if (!r.ok) throw new Error(`GitHub answered ${r.status}`);
