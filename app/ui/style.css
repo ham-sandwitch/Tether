@@ -84,6 +84,10 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .toggles label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .toggles select { font: inherit; padding: 2px 4px; }
 .status { font-size: 12px; color: var(--accent); }
+.card .toggles + details { margin-top: 8px; }
+.speed { align-items: center; gap: 8px; }
+.speed button { white-space: nowrap; }
+dialog label.check { display: flex; align-items: center; gap: 8px; margin: 10px 0 4px; }
 
 .list { display: flex; flex-direction: column; gap: 8px; }
 .item {
@@ -124,6 +128,7 @@ dialog {
 }
 dialog::backdrop { background: rgba(0, 0, 0, .35); }
 dialog input { width: 100%; margin-bottom: 8px; }
+dialog label.check input { width: auto; margin: 0; flex: none; }
 .code { font: 600 34px/1.2 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .12em; text-align: center; padding: 12px; }
 .code-input { font: 600 24px ui-monospace, Menlo, Consolas, monospace; letter-spacing: .2em; text-align: center; }
 

@@ -45,6 +45,32 @@ pub enum StreamKind {
     File = 4,
     /// Input events for a remote-desktop or KVM session (unidirectional): [`InputEvent`] stream.
     Input = 5,
+    /// Connection speed test (bidirectional): a [`SpeedTest`] header, then
+    /// filler bytes one way, then a [`SpeedTestResult`] back when the
+    /// responder was the receiver.
+    SpeedTest = 6,
+}
+
+/// Which way the filler bytes of a speed test flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpeedDirection {
+    /// The side that opened the stream sends; the other measures.
+    ToResponder,
+    /// The other side sends for `millis`; the opener measures.
+    FromResponder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedTest {
+    pub direction: SpeedDirection,
+    pub millis: u32,
+}
+
+/// What the receiving side measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedTestResult {
+    pub bytes: u64,
+    pub micros: u64,
 }
 
 impl TryFrom<u8> for StreamKind {
@@ -56,6 +82,7 @@ impl TryFrom<u8> for StreamKind {
             3 => Self::Clipboard,
             4 => Self::File,
             5 => Self::Input,
+            6 => Self::SpeedTest,
             o => return Err(ProtoError::UnknownStream(o)),
         })
     }
@@ -148,7 +175,9 @@ pub enum Control {
     NotifyDismissed { id: String },
 
     // Remote desktop: the viewer asks, the host answers.
-    RemoteRequest { display: Option<u32>, max_width: u32, max_height: u32 },
+    /// `max_bitrate_kbps` is the most the viewer wants to receive; 0 lets the
+    /// host choose.
+    RemoteRequest { display: Option<u32>, max_width: u32, max_height: u32, max_bitrate_kbps: u32 },
     RemoteAccepted { session: u32, width: u32, height: u32 },
     RemoteDenied { reason: String },
     RemoteEnd { session: u32 },

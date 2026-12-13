@@ -29,6 +29,8 @@ pub struct PeerSession {
     pub view: Mutex<Option<remote::ViewHandle>>,
     /// The peer's shared keyboard/mouse is currently driving this machine.
     pub kvm_in: AtomicBool,
+    /// Answering a speed test from the peer.
+    pub speed_busy: AtomicBool,
 }
 
 impl PeerSession {
@@ -49,6 +51,11 @@ impl PeerSession {
 
     pub fn is_viewing(&self) -> bool {
         self.view.lock().unwrap().is_some()
+    }
+
+    /// Asked to view the peer's screen; no answer yet.
+    pub fn is_view_pending(&self) -> bool {
+        self.view.lock().unwrap().as_ref().is_some_and(|v| v.is_pending())
     }
 
     pub fn is_hosting(&self) -> bool {
@@ -197,7 +204,7 @@ fn store_paired(inner: &Inner, fp: [u8; 32], info: DeviceInfo, addr: Option<Sock
     }
     let mut store = inner.store.lock().unwrap();
     let permissions = store.get(&id).map(|p| p.permissions.clone()).unwrap_or_default();
-    let peer = PairedPeer { id, name: info.name, os: info.os, fingerprint: fp, macs: info.macs, last_addr: addr, permissions };
+    let peer = PairedPeer { id, name: info.name, os: info.os, fingerprint: fp, macs: info.macs, last_addr: addr, permissions, link: None };
     store.upsert(peer.clone())?;
     Ok(peer)
 }
@@ -254,6 +261,7 @@ fn register(
         host: Mutex::new(None),
         view: Mutex::new(None),
         kvm_in: AtomicBool::new(false),
+        speed_busy: AtomicBool::new(false),
     });
     {
         let mut sessions = inner.sessions.lock().unwrap();
@@ -372,8 +380,8 @@ fn handle_control(inner: &Arc<Inner>, s: &Arc<PeerSession>, m: Control) {
             }
         }
         Control::NotifyDismissed { .. } => {}
-        Control::RemoteRequest { display, max_width, max_height } => {
-            remote::on_request(inner.clone(), s.clone(), display, max_width, max_height);
+        Control::RemoteRequest { display, max_width, max_height, max_bitrate_kbps } => {
+            remote::on_request(inner.clone(), s.clone(), display, max_width, max_height, max_bitrate_kbps);
         }
         Control::RemoteAccepted { session, width, height } => remote::on_accepted(inner.clone(), s.clone(), session, width, height),
         Control::RemoteDenied { reason } => remote::stop_viewing_local(inner, s, Some(reason)),
@@ -430,6 +438,11 @@ async fn accept_bi(inner: Arc<Inner>, s: Arc<PeerSession>) {
         tokio::spawn(async move {
             match read_kind(&mut recv).await {
                 Ok(StreamKind::File) => receive_file(&inner, &s, send, recv).await,
+                Ok(StreamKind::SpeedTest) => {
+                    if let Err(e) = crate::speed::respond(&s, send, recv).await {
+                        tracing::debug!("speed test: {e:#}");
+                    }
+                }
                 _ => {
                     let _ = send.reset(1u32.into());
                 }

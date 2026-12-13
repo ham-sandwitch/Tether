@@ -86,6 +86,12 @@ async fn wake(agent: State<'_, Agent>, peer_id: String) -> CmdResult<()> {
     agent.wake(&peer_id).await.map_err(err)
 }
 
+/// Measure the connection to a device (about 4 s).
+#[tauri::command]
+async fn speed_test(agent: State<'_, Agent>, peer_id: String) -> CmdResult<tether_net::LinkStats> {
+    agent.speed_test(&peer_id).await.map_err(err)
+}
+
 #[tauri::command]
 async fn start_remote(agent: State<'_, Agent>, peer_id: String, display: Option<u32>) -> CmdResult<()> {
     agent.start_remote(&peer_id, display).await.map_err(err)
@@ -137,19 +143,71 @@ fn tether_input_permission() -> bool {
 
 #[cfg(target_os = "macos")]
 mod mac_perms {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Opaque([u8; 0]);
+
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
     }
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        static kAXTrustedCheckOptionPrompt: *const c_void;
     }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: Opaque;
+        static kCFTypeDictionaryValueCallBacks: Opaque;
+        fn CFDictionaryCreate(
+            alloc: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            count: isize,
+            key_callbacks: *const Opaque,
+            value_callbacks: *const Opaque,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
     pub fn screen() -> bool {
         unsafe { CGPreflightScreenCaptureAccess() }
     }
     pub fn accessibility() -> bool {
         unsafe { AXIsProcessTrusted() }
+    }
+
+    /// Ask macOS to show its prompt, which also lists this exact build in
+    /// System Settings.
+    pub fn request_screen() {
+        unsafe {
+            CGRequestScreenCaptureAccess();
+        }
+    }
+
+    pub fn request_accessibility() {
+        // SAFETY: plain CoreFoundation calls; the dictionary is released after use.
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            AXIsProcessTrustedWithOptions(dict);
+            if !dict.is_null() {
+                CFRelease(dict);
+            }
+        }
     }
 }
 
@@ -161,6 +219,43 @@ mod mac_perms {
     pub fn accessibility() -> bool {
         true
     }
+}
+
+/// macOS ties privacy permissions to the exact signed build, so after an
+/// update (these builds aren't signed with a fixed certificate) the switch in
+/// System Settings can be on for the old build only. Clear Tether's entry
+/// and ask again, so the current build is the one listed.
+#[tauri::command]
+async fn fix_mac_permission(kind: String) -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let service = match kind.as_str() {
+            "screen" => "ScreenCapture",
+            "accessibility" => "Accessibility",
+            _ => return Err("unknown permission".into()),
+        };
+        let out = std::process::Command::new("tccutil").args(["reset", service, "app.tether.desktop"]).output().map_err(err)?;
+        if !out.status.success() {
+            tracing::warn!("tccutil reset {service}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        match kind.as_str() {
+            "screen" => mac_perms::request_screen(),
+            _ => mac_perms::request_accessibility(),
+        }
+        let anchor = if kind == "screen" { "Privacy_ScreenCapture" } else { "Privacy_Accessibility" };
+        let _ = std::process::Command::new("open")
+            .arg(format!("x-apple.systempreferences:com.apple.preference.security?{anchor}"))
+            .spawn();
+    }
+    let _ = kind;
+    Ok(())
+}
+
+/// Restart Tether (macOS applies Screen Recording only to a fresh start).
+#[tauri::command]
+async fn restart_app(app: AppHandle, agent: State<'_, Agent>) -> CmdResult<()> {
+    agent.shutdown().await;
+    app.restart();
 }
 
 /// Open the System Settings pane for a macOS privacy permission.
@@ -423,6 +518,9 @@ fn main() {
             permission_status,
             open_privacy_settings,
             firewall_status,
+            speed_test,
+            fix_mac_permission,
+            restart_app,
             allow_firewall,
             log_path,
         ])

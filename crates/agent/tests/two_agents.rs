@@ -304,3 +304,25 @@ async fn cancelled_request_closes_the_prompt() {
     a.stop_remote(&idb);
     next_event(&mut ev_b, |e| matches!(e, AgentEvent::Hosting { active: false, .. })).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speed_test_measures_and_is_remembered() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fakes = Fakes::default();
+    let a = agent(da.path(), &fakes).await;
+    let b = agent(db.path(), &fakes).await;
+    let code = b.open_pairing();
+    a.pair(&b.local_addr().unwrap().to_string(), &code).await.unwrap();
+    let idb = b.device_id();
+    wait_for("connection", || online(&a, &idb)).await;
+
+    let mut ev = a.subscribe();
+    let link = a.speed_test(&idb).await.unwrap();
+    assert!(link.down_mbps > 10.0 && link.up_mbps > 10.0, "{link:?}");
+    let e = next_event(&mut ev, |e| matches!(e, AgentEvent::SpeedTest { .. })).await;
+    assert!(matches!(e, AgentEvent::SpeedTest { result: Some(_), error: None, .. }), "{e:?}");
+    let view = a.peers().into_iter().find(|p| p.id == idb).unwrap();
+    assert_eq!(view.link, Some(link));
+    // A second test right after works too (the responder is free again).
+    a.speed_test(&idb).await.unwrap();
+}

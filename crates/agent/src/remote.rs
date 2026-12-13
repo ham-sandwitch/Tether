@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tether_capture::DisplayGeometry;
-use tether_codec::{default_bitrate, fit_size, resize, H264Encoder, VideoEncoder};
+use tether_codec::{default_bitrate, fit_size, H264Encoder, Scaler, VideoEncoder};
 use tether_net::RemotePolicy;
 use tether_proto::{chunk_frame, read_frame, write_frame, Control, FrameAssembler, InputEvent, VideoChunk};
 use tether_viewer::{FromViewer, ToViewer};
@@ -26,6 +26,21 @@ pub struct HostHandle {
     keyframe: Arc<AtomicBool>,
     bitrate: Arc<AtomicU32>,
     max_bitrate: u32,
+    min_bitrate: u32,
+    fps: u32,
+}
+
+/// What the viewer asks for: the user's quality choice for this device, or
+/// in Auto 60% of the measured speed from it (capped at 50 Mbit/s). 0 lets
+/// the host choose.
+pub fn target_kbps(quality_kbps: u32, link: Option<tether_net::LinkStats>) -> u32 {
+    if quality_kbps > 0 {
+        return quality_kbps;
+    }
+    match link {
+        Some(l) if l.down_mbps > 0.0 => ((l.down_mbps * 0.6 * 1000.0) as u32).clamp(2_000, 50_000),
+        _ => 0,
+    }
 }
 
 pub struct ViewHandle {
@@ -35,6 +50,12 @@ pub struct ViewHandle {
     reason: Arc<Mutex<Option<String>>>,
     /// Tell the host when we stop (false when the host ended it).
     notify_peer: Arc<AtomicBool>,
+}
+
+impl ViewHandle {
+    pub fn is_pending(&self) -> bool {
+        self.session_id.is_none()
+    }
 }
 
 // ---------------------------------------------------------------- viewer side
@@ -63,7 +84,22 @@ pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) ->
         .max_by_key(|(w, h)| w * h)
         .unwrap_or((1920, 1080));
     inner.emit(AgentEvent::PeersChanged);
-    if let Err(e) = s.send(Control::RemoteRequest { display, max_width, max_height }) {
+    // In Auto, measure the connection the first time (about 2 s).
+    let peer = inner.peer(peer_id);
+    let quality = peer.as_ref().map(|p| p.permissions.view_quality_kbps).unwrap_or(0);
+    let mut link = peer.and_then(|p| p.link);
+    if quality == 0 && link.is_none() {
+        match crate::speed_test(inner, peer_id, 800).await {
+            Ok(l) => link = Some(l),
+            Err(e) => tracing::info!("quick speed test failed, letting the host choose: {e:#}"),
+        }
+        if !s.is_viewing() {
+            return Ok(()); // cancelled meanwhile
+        }
+    }
+    let max_bitrate_kbps = target_kbps(quality, link);
+    tracing::info!(peer = %s.name(), max_bitrate_kbps, "asking to view");
+    if let Err(e) = s.send(Control::RemoteRequest { display, max_width, max_height, max_bitrate_kbps }) {
         stop_viewing_local(inner, &s, None);
         return Err(e);
     }
@@ -252,7 +288,7 @@ pub fn stop_viewing(inner: &Arc<Inner>, peer_id: &str) {
 
 // ------------------------------------------------------------------ host side
 
-pub fn on_request(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, max_w: u32, max_h: u32) {
+pub fn on_request(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, max_w: u32, max_h: u32, max_kbps: u32) {
     tokio::spawn(async move {
         if s.is_hosting() {
             let _ = s.send(Control::RemoteDenied { reason: "already being viewed".into() });
@@ -283,17 +319,17 @@ pub fn on_request(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, 
         }
         let max_w = if max_w == 0 { 1920 } else { max_w.min(7680) };
         let max_h = if max_h == 0 { 1080 } else { max_h.min(4320) };
-        start_hosting(inner, s, display, max_w, max_h);
+        start_hosting(inner, s, display, max_w, max_h, max_kbps);
     });
 }
 
-fn start_hosting(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, max_w: u32, max_h: u32) {
+fn start_hosting(inner: Arc<Inner>, s: Arc<PeerSession>, display: Option<u32>, max_w: u32, max_h: u32, max_kbps: u32) {
     let fps = inner.settings.lock().unwrap().remote_fps.clamp(5, 60);
     std::thread::Builder::new()
         .name("tether-host".into())
         .spawn(move || {
             let session_id: u32 = rand::random::<u32>() | 1;
-            if let Err(e) = host_loop(&inner, &s, session_id, display, fps, max_w, max_h) {
+            if let Err(e) = host_loop(&inner, &s, session_id, display, fps, (max_w, max_h), max_kbps) {
                 tracing::warn!("hosting failed: {e:#}");
                 let _ = s.send(Control::RemoteDenied { reason: format!("could not share the screen: {e}") });
             }
@@ -322,8 +358,8 @@ fn host_loop(
     session_id: u32,
     display: Option<u32>,
     fps: u32,
-    max_w: u32,
-    max_h: u32,
+    (max_w, max_h): (u32, u32),
+    max_kbps: u32,
 ) -> Result<()> {
     let mut source = (inner.backends.screen)(display, fps)?;
     let mut frame = None;
@@ -335,18 +371,25 @@ fn host_loop(
     }
     let mut frame = frame.context("the screen produced no frames (is screen recording allowed?)")?;
     let (w, h) = fit_size(frame.width, frame.height, max_w, max_h);
-    let base = default_bitrate(w, h, fps);
-    let mut enc = H264Encoder::new(w, h, fps, base)?;
+    // The viewer's limit (from its quality setting or speed test), else a
+    // generous default for the resolution. Start at half and climb.
+    let target = if max_kbps > 0 { max_kbps.saturating_mul(1000) } else { default_bitrate(w, h, fps) * 2 };
+    let start = (target / 2).max(1_000_000).min(target);
+    tracing::info!("sharing {w}x{h} at {fps} fps, up to {} kbit/s", target / 1000);
+    let mut enc = H264Encoder::new(w, h, fps, start)?;
+    let mut scaler = Scaler::default();
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe = Arc::new(AtomicBool::new(false));
-    let bitrate = Arc::new(AtomicU32::new(base));
+    let bitrate = Arc::new(AtomicU32::new(start));
     *s.host.lock().unwrap() = Some(HostHandle {
         session_id,
         geometry: source.geometry(),
         stop: stop.clone(),
         keyframe: keyframe.clone(),
         bitrate: bitrate.clone(),
-        max_bitrate: base * 2,
+        max_bitrate: target,
+        min_bitrate: (target / 4).max(500_000).min(target),
+        fps,
     });
     s.send(Control::RemoteAccepted { session: session_id, width: w, height: h })?;
     inner.emit(AgentEvent::Hosting { peer_id: s.peer_id.clone(), name: s.name(), active: true });
@@ -361,8 +404,14 @@ fn host_loop(
                 enc.request_keyframe();
             }
             enc.set_bitrate(bitrate.load(Ordering::SeqCst));
-            let img = if (frame.width, frame.height) == (w, h) { frame.clone() } else { resize(&frame, w, h) };
-            if let Some(out) = enc.encode(&img)? {
+            let scaled;
+            let img = if (frame.width, frame.height) == (w, h) {
+                &frame
+            } else {
+                scaled = scaler.resize(&frame, w, h);
+                &scaled
+            };
+            if let Some(out) = enc.encode(img)? {
                 n = n.wrapping_add(1);
                 for c in chunk_frame(session_id, n, out.keyframe, &out.data) {
                     let bytes = bytes::Bytes::from(tether_proto::encode(&c)?);
@@ -395,13 +444,25 @@ pub fn on_keyframe_request(s: &PeerSession) {
     }
 }
 
-/// Simple adaptive bitrate: back off by a quarter on loss, creep up otherwise.
+/// Adaptive bitrate, from the viewer's report every 2 s: back off 20% when
+/// more than ~2% of frames were lost, otherwise climb 25%, staying between a
+/// quarter of the target and the target.
 pub fn on_stats(s: &PeerSession, lost: u32) {
     if let Some(h) = s.host.lock().unwrap().as_ref() {
         let cur = h.bitrate.load(Ordering::SeqCst);
-        let next = if lost > 0 { cur * 3 / 4 } else { cur + cur / 10 };
-        h.bitrate.store(next.clamp(500_000, h.max_bitrate), Ordering::SeqCst);
+        let next = next_bitrate(cur, lost, h.fps, h.min_bitrate, h.max_bitrate);
+        if next != cur {
+            tracing::debug!(lost, "bitrate {} -> {} kbit/s", cur / 1000, next / 1000);
+        }
+        h.bitrate.store(next, Ordering::SeqCst);
     }
+}
+
+fn next_bitrate(cur: u32, lost: u32, fps: u32, min: u32, max: u32) -> u32 {
+    // About 2% of the frames sent in a 2 s window, and at least 2.
+    let tolerated = (fps * 2 / 50).max(1);
+    let next = if lost > tolerated { cur / 5 * 4 } else { cur.saturating_add(cur / 4) };
+    next.clamp(min, max)
 }
 
 /// The peer ended a session. Ignore ends for sessions that are already over
@@ -438,5 +499,31 @@ pub fn stop_hosting_session(_inner: &Arc<Inner>, s: &PeerSession, why: &str) {
 pub fn stop_hosting(inner: &Arc<Inner>, peer_id: &str, why: &str) {
     if let Some(s) = inner.session(peer_id) {
         stop_hosting_session(inner, &s, why);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrate_adapts_within_bounds() {
+        let (min, max) = (2_000_000, 8_000_000);
+        assert_eq!(next_bitrate(4_000_000, 0, 30, min, max), 5_000_000);
+        assert_eq!(next_bitrate(7_000_000, 0, 30, min, max), max);
+        // A lost frame or so is normal on Wi-Fi.
+        assert_eq!(next_bitrate(4_000_000, 1, 30, min, max), 5_000_000);
+        assert_eq!(next_bitrate(4_000_000, 5, 30, min, max), 3_200_000);
+        assert_eq!(next_bitrate(2_100_000, 9, 30, min, max), min);
+    }
+
+    #[test]
+    fn target_follows_quality_and_speed() {
+        let link = |down| Some(tether_net::LinkStats { down_mbps: down, up_mbps: 0.0, rtt_ms: 1, tested_at: 0 });
+        assert_eq!(target_kbps(10_000, link(900.0)), 10_000);
+        assert_eq!(target_kbps(0, link(900.0)), 50_000);
+        assert_eq!(target_kbps(0, link(20.0)), 12_000);
+        assert_eq!(target_kbps(0, link(1.0)), 2_000);
+        assert_eq!(target_kbps(0, None), 0);
     }
 }

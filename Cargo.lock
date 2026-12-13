@@ -1255,6 +1255,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "document-features"
+version = "0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
+dependencies = [
+ "litrs",
+]
+
+[[package]]
 name = "dom_query"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1501,6 +1510,18 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "fast_image_resize"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbc7fe45cf92b43817ff62a3723e862b85bd1d06288f63007f7645d1d2f7a060"
+dependencies = [
+ "cfg-if",
+ "document-features",
+ "num-traits",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "fastbloom"
@@ -2810,6 +2831,12 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+
+[[package]]
+name = "litrs"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lock_api"
@@ -5605,7 +5632,7 @@ dependencies = [
 
 [[package]]
 name = "tether-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5634,7 +5661,7 @@ dependencies = [
 
 [[package]]
 name = "tether-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -5656,7 +5683,7 @@ dependencies = [
 
 [[package]]
 name = "tether-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "tether-codec",
@@ -5667,7 +5694,7 @@ dependencies = [
 
 [[package]]
 name = "tether-clipboard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5678,16 +5705,18 @@ dependencies = [
 
 [[package]]
 name = "tether-codec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
+ "fast_image_resize",
  "openh264",
+ "openh264-sys2",
  "tracing",
 ]
 
 [[package]]
 name = "tether-files"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "sha2 0.10.9",
@@ -5699,7 +5728,7 @@ dependencies = [
 
 [[package]]
 name = "tether-input"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -5712,7 +5741,7 @@ dependencies = [
 
 [[package]]
 name = "tether-kvm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -5725,7 +5754,7 @@ dependencies = [
 
 [[package]]
 name = "tether-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "directories",
@@ -5752,7 +5781,7 @@ dependencies = [
 
 [[package]]
 name = "tether-notify"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "notify-rust",
@@ -5765,7 +5794,7 @@ dependencies = [
 
 [[package]]
 name = "tether-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "postcard",
  "serde",
@@ -5775,7 +5804,7 @@ dependencies = [
 
 [[package]]
 name = "tether-system"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "mac_address",
@@ -5786,7 +5815,7 @@ dependencies = [
 
 [[package]]
 name = "tether-viewer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "postcard",

@@ -9,7 +9,9 @@ Tether links your Windows and Mac computers on the same network:
 - **Shared keyboard and mouse.** Move the pointer past a screen edge to control the other computer with this keyboard and mouse, like a software KVM switch.
 - **Wake-on-LAN and power actions.** Wake, lock, sleep, restart or shut down the other computer.
 
-Each feature can be turned on or off separately for each paired device. Remote control asks first by default.
+Each feature can be turned on or off separately for each paired device. Remote control asks first by default. To skip the question for a device you trust, tick **Always allow … without asking** in the request, or set **May view & control this computer** to **Always allow** on its card.
+
+**Screen quality.** Each device card has a **Screen quality** choice (Auto, or a fixed 4/10/25/50 Mbit/s) and a **Test speed** button that measures the connection both ways. In Auto, Tether uses 60% of the measured speed (up to 50 Mbit/s) as the ceiling and runs a quick test the first time you view a device. The host starts at half the ceiling and adapts to lost frames as it goes. Both computers need Tether 0.1.2 or later.
 
 ## How it works
 
@@ -33,7 +35,7 @@ app/         Tauri v2 desktop app: tray icon, settings window (plain HTML/JS in 
 ```
 
 - **Security.** Each device has its own self-signed certificate. Pairing uses a 6-digit code with SPAKE2: both certificate fingerprints are bound into the exchange, so a man-in-the-middle can't pair. After pairing, each device pins the other's fingerprint and refuses connections from any other certificate. All traffic is TLS 1.3 over QUIC.
-- **Transport.** There is one QUIC connection per device pair. Control messages, input, clipboard and each file use separate streams, so a large file never delays the mouse. Video goes in unreliable datagrams. When a frame is lost, the viewer asks for a keyframe and the host lowers the bitrate.
+- **Transport.** There is one QUIC connection per device pair. Control messages, input, clipboard and each file use separate streams, so a large file never delays the mouse. Video goes in unreliable datagrams. When a frame is lost, the viewer asks for a keyframe. The host lowers the bitrate when more than a few frames are lost and raises it again while delivery is clean, within the limit the viewer asked for.
 - **Discovery.** Devices find each other with mDNS (`_tether._udp`), on UDP port 47800 when it's free. If discovery is blocked on the network, use **Connect by address** instead.
 - **Internet access later.** Connection setup sits behind a `Connector` trait (`crates/net/src/transport.rs`). A relay or hole-punching connector can be added without changing any feature code.
 
@@ -85,6 +87,8 @@ cargo run --bin tetherd -- --config /tmp/tether-a
 | Network | Local Network (prompted on first run) | Windows Firewall: the app offers an **Allow Tether** button, which adds a firewall rule after an administrator prompt |
 
 The Settings tab shows what's missing and opens the right System Settings page.
+
+**macOS: the switch is on but Tether is still refused.** macOS ties Screen Recording and Accessibility to the exact app build. Tether's builds are not signed with an Apple certificate, so after an update the switch in System Settings can belong to the old version. In Tether's **Settings**, click **Fix** next to the permission: Tether clears the old entry and asks again. Switch Tether on in the list that opens, then click **Restart Tether**. This is needed after each update until the builds are signed.
 
 Devices find each other with mDNS (`_tether._udp`) and, because routers and OS mDNS services sometimes get in the way, also with a UDP broadcast beacon on port 47801. If neither works, **Connect by address** pairs with a typed IP address. The app writes a log to `tether.log` in its config folder (**Settings → Show log file**).
 

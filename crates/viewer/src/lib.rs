@@ -99,21 +99,39 @@ impl Placement {
     }
 }
 
-/// Draw `img` letterboxed into a softbuffer (0RGB u32 pixels).
-pub fn blit(img: &RgbaImage, buf: &mut [u32], win_w: u32, win_h: u32) -> Placement {
-    let p = place(img.width, img.height, win_w, win_h);
-    buf.fill(0x0010_1014);
-    let xs: Vec<usize> = (0..p.w).map(|x| (x as u64 * img.width as u64 / p.w as u64) as usize).collect();
-    for y in 0..p.h {
-        let sy = (y as u64 * img.height as u64 / p.h as u64) as usize;
-        let src = &img.data[sy * img.width as usize * 4..][..img.width as usize * 4];
-        let row = &mut buf[((p.y + y) * win_w + p.x) as usize..][..p.w as usize];
-        for (x, sx) in xs.iter().enumerate() {
-            let s = &src[sx * 4..sx * 4 + 4];
-            row[x] = (s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32;
+/// Scales frames to the window with a proper filter, reusing its buffers.
+#[derive(Default)]
+pub struct Blitter {
+    scaler: tether_codec::Scaler,
+    scaled: Vec<u8>,
+}
+
+impl Blitter {
+    /// Draw `img` letterboxed into a softbuffer (0RGB u32 pixels).
+    pub fn blit(&mut self, img: &RgbaImage, buf: &mut [u32], win_w: u32, win_h: u32) -> Placement {
+        let p = place(img.width, img.height, win_w, win_h);
+        buf.fill(0x0010_1014);
+        if p.w == 0 || p.h == 0 {
+            return p;
         }
+        let src: &[u8] = if (p.w, p.h) == (img.width, img.height) {
+            &img.data
+        } else {
+            self.scaled.resize((p.w * p.h * 4) as usize, 0);
+            if self.scaler.resize_into(img, &mut self.scaled, p.w, p.h).is_err() {
+                return p;
+            }
+            &self.scaled
+        };
+        for y in 0..p.h as usize {
+            let srow = &src[y * p.w as usize * 4..][..p.w as usize * 4];
+            let row = &mut buf[(p.y as usize + y) * win_w as usize + p.x as usize..][..p.w as usize];
+            for (d, s) in row.iter_mut().zip(srow.chunks_exact(4)) {
+                *d = (s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32;
+            }
+        }
+        p
     }
-    p
 }
 
 enum UserEvent {
@@ -128,6 +146,7 @@ struct App {
     surface: Option<softbuffer::Surface<Rc<winit::window::Window>, Rc<winit::window::Window>>>,
     frame: Option<RgbaImage>,
     placement: Placement,
+    blitter: Blitter,
     title: String,
     size: (u32, u32),
     swap: bool,
@@ -150,7 +169,7 @@ impl App {
         }
         let Ok(mut buf) = surface.buffer_mut() else { return };
         match &self.frame {
-            Some(img) => self.placement = blit(img, &mut buf, sz.width, sz.height),
+            Some(img) => self.placement = self.blitter.blit(img, &mut buf, sz.width, sz.height),
             None => buf.fill(0x0010_1014),
         }
         let _ = buf.present();
@@ -328,6 +347,7 @@ pub fn run(addr: &str, token: &str) -> Result<()> {
         surface: None,
         frame: None,
         placement: Placement { x: 0, y: 0, w: 1, h: 1 },
+        blitter: Blitter::default(),
         title,
         size: (width, height),
         swap: swap_ctrl_meta,
@@ -369,8 +389,13 @@ mod tests {
         let mut img = RgbaImage::new(2, 2);
         img.data[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
         let mut buf = vec![0u32; 4];
-        blit(&img, &mut buf, 2, 2);
+        Blitter::default().blit(&img, &mut buf, 2, 2);
         assert_eq!(buf[0], 0x112233);
+        // Scaled down into a bigger window region still works.
+        let big = RgbaImage::new(64, 32);
+        let mut buf = vec![0u32; 40 * 40];
+        let p = Blitter::default().blit(&big, &mut buf, 40, 40);
+        assert_eq!((p.w, p.h), (40, 20));
     }
 
     #[test]

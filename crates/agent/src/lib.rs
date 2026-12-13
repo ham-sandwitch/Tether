@@ -9,6 +9,7 @@ mod kvm;
 mod remote;
 mod session;
 mod settings;
+mod speed;
 
 pub use backends::Backends;
 pub use settings::Settings;
@@ -20,7 +21,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tether_net::{DiscoveredPeer, DiscoveryEvent, Identity, Node, PairedPeer, PeerStore, Permissions};
+use tether_net::{DiscoveredPeer, DiscoveryEvent, Identity, LinkStats, Node, PairedPeer, PeerStore, Permissions};
 use tether_proto::{Control, DeviceInfo, Os, SystemAction};
 use tokio::sync::{broadcast, oneshot};
 
@@ -65,8 +66,12 @@ pub struct PeerView {
     pub permissions: Option<Permissions>,
     pub can_wake: bool,
     pub viewing: bool,
+    /// Viewing was requested and the other device hasn't answered yet.
+    pub view_pending: bool,
     pub hosting: bool,
     pub kvm_active: bool,
+    /// Last connection speed test.
+    pub link: Option<LinkStats>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +88,8 @@ pub enum AgentEvent {
     /// A request from `RemoteRequest` was answered, timed out or withdrawn:
     /// close its prompt.
     RemoteRequestClosed { request_id: u64 },
+    /// A connection speed test finished.
+    SpeedTest { peer_id: String, result: Option<LinkStats>, error: Option<String> },
     /// This machine is (or stopped) being viewed by a peer.
     Hosting { peer_id: String, name: String, active: bool },
     /// This machine is (or stopped) viewing a peer.
@@ -291,8 +298,10 @@ impl Agent {
                     permissions: Some(p.permissions.clone()),
                     can_wake: !p.macs.is_empty(),
                     viewing: s.map(|s| s.is_viewing()).unwrap_or(false),
+                    view_pending: s.map(|s| s.is_view_pending()).unwrap_or(false),
                     hosting: s.map(|s| s.is_hosting()).unwrap_or(false),
                     kvm_active: kvm_peer.as_deref() == Some(p.id.as_str()),
+                    link: p.link,
                 }
             })
             .collect();
@@ -307,8 +316,10 @@ impl Agent {
                     permissions: None,
                     can_wake: false,
                     viewing: false,
+                    view_pending: false,
                     hosting: false,
                     kvm_active: false,
+                    link: None,
                 });
             }
         }
@@ -406,6 +417,17 @@ impl Agent {
         Ok(())
     }
 
+    /// Measure the connection to a peer in both directions (about 4 s) and
+    /// remember the result for choosing screen-sharing quality.
+    pub async fn speed_test(&self, peer_id: &str) -> Result<LinkStats> {
+        let r = speed_test(&self.inner, peer_id, 2_000).await;
+        match &r {
+            Ok(l) => self.inner.emit(AgentEvent::SpeedTest { peer_id: peer_id.into(), result: Some(*l), error: None }),
+            Err(e) => self.inner.emit(AgentEvent::SpeedTest { peer_id: peer_id.into(), result: None, error: Some(format!("{e:#}")) }),
+        }
+        r
+    }
+
     /// Ask to view and control a peer's screen. Opens the viewer window
     /// once the peer accepts.
     pub async fn start_remote(&self, peer_id: &str, display: Option<u32>) -> Result<()> {
@@ -433,6 +455,16 @@ impl Agent {
     pub fn download_dir(&self) -> PathBuf {
         self.inner.settings.lock().unwrap().download_dir.clone()
     }
+}
+
+/// Run a speed test and save the result on the paired peer.
+pub(crate) async fn speed_test(inner: &Arc<Inner>, peer_id: &str, millis: u32) -> Result<LinkStats> {
+    let s = inner.session(peer_id).context("device is offline")?;
+    let link = speed::run(&s, millis).await?;
+    tracing::info!(peer = %s.name(), "speed test: down {:.0} Mbit/s, up {:.0} Mbit/s, {} ms", link.down_mbps, link.up_mbps, link.rtt_ms);
+    inner.store.lock().unwrap().update(peer_id, |p| p.link = Some(link))?;
+    inner.emit(AgentEvent::PeersChanged);
+    Ok(link)
 }
 
 /// A random id that survives the trip through JavaScript, whose numbers are

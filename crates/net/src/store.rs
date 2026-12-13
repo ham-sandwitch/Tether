@@ -28,6 +28,9 @@ pub struct Permissions {
     pub swap_ctrl_meta: bool,
     /// Which edge of this machine's screens the peer sits beyond (KVM).
     pub kvm_edge: Option<Edge>,
+    /// When viewing *this peer's* screen: the most video bitrate to ask for,
+    /// in kbit/s. 0 means automatic, from the last speed test.
+    pub view_quality_kbps: u32,
 }
 
 impl Default for Permissions {
@@ -41,11 +44,12 @@ impl Default for Permissions {
             kvm: false,
             swap_ctrl_meta: false,
             kvm_edge: None,
+            view_quality_kbps: 0,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairedPeer {
     pub id: String,
     pub name: String,
@@ -58,6 +62,21 @@ pub struct PairedPeer {
     pub last_addr: Option<std::net::SocketAddr>,
     #[serde(default)]
     pub permissions: Permissions,
+    /// Last measured connection speed to this device.
+    #[serde(default)]
+    pub link: Option<LinkStats>,
+}
+
+/// Result of a connection speed test, from this device's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LinkStats {
+    /// From the other device to this one.
+    pub down_mbps: f64,
+    /// From this device to the other one.
+    pub up_mbps: f64,
+    pub rtt_ms: u32,
+    /// Unix time in seconds.
+    pub tested_at: u64,
 }
 
 mod hex_fp {
@@ -170,6 +189,7 @@ mod tests {
             macs: vec![[1, 2, 3, 4, 5, 6]],
             last_addr: None,
             permissions: Permissions::default(),
+            link: None,
         };
         s.upsert(peer.clone()).unwrap();
         s.update("abc", |p| p.permissions.kvm = true).unwrap();

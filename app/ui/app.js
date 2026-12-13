@@ -6,7 +6,7 @@ const invoke = T.core.invoke;
 const $ = (s, el = document) => el.querySelector(s);
 
 const OS_NAMES = { Windows: "Windows", MacOs: "macOS", Linux: "Linux", Other: "" };
-const state = { peers: [], settings: null, transfers: new Map(), hosting: new Map(), pending: new Map() };
+const state = { peers: [], settings: null, transfers: new Map(), hosting: new Map(), pending: new Map(), testing: new Set() };
 
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -93,6 +93,45 @@ function remoteSelect(peer) {
   return h("label", {}, "May view & control this computer", sel);
 }
 
+const QUALITIES = [
+  [0, "Auto (from speed test)"],
+  [4000, "Data saver · 4 Mbit/s"],
+  [10000, "Balanced · 10 Mbit/s"],
+  [25000, "High · 25 Mbit/s"],
+  [50000, "Maximum · 50 Mbit/s"],
+];
+
+function qualitySelect(peer) {
+  const sel = h("select", {}, ...QUALITIES.map(([v, label]) => h("option", { value: String(v) }, label)));
+  sel.value = String(peer.permissions.view_quality_kbps || 0);
+  if (sel.value !== String(peer.permissions.view_quality_kbps || 0)) sel.value = "0";
+  sel.addEventListener("change", () => updatePerms(peer, { view_quality_kbps: Number(sel.value) }));
+  return h("label", {}, "Screen quality when I view it", sel);
+}
+
+function fmtMbps(v) {
+  return v >= 100 ? Math.round(v).toString() : v.toFixed(1);
+}
+
+function linkText(p) {
+  if (state.testing.has(p.id)) return "Testing connection speed…";
+  const l = p.link;
+  if (!l) return "Connection speed not measured yet";
+  return `↓ ${fmtMbps(l.down_mbps)} Mbit/s · ↑ ${fmtMbps(l.up_mbps)} Mbit/s · ${l.rtt_ms} ms`;
+}
+
+async function runSpeedTest(p) {
+  state.testing.add(p.id);
+  renderPeers();
+  try {
+    await invoke("speed_test", { peerId: p.id });
+  } catch (e) {
+    toast(`Speed test failed: ${e}`, 6000);
+  }
+  state.testing.delete(p.id);
+  refresh();
+}
+
 function edgeSelect(peer) {
   const sel = h("select", {},
     h("option", { value: "" }, "Off"),
@@ -111,7 +150,7 @@ function peerCard(p) {
   const status = state.pending.get(p.id) || "";
   const actions = h("div", { class: "actions" });
   if (p.viewing) {
-    const waiting = state.pending.has(p.id);
+    const waiting = p.view_pending || state.pending.has(p.id);
     actions.append(h("button", { onclick: () => call("stop_remote", { peerId: p.id }) }, waiting ? "Cancel" : "Stop viewing"));
   } else {
     actions.append(h("button", {
@@ -133,10 +172,16 @@ function peerCard(p) {
     actions.append(h("button", { onclick: () => call("wake", { peerId: p.id }, `Wake signal sent to ${p.name}`) }, "Wake"));
   }
 
+  const screen = h("div", { class: "toggles" },
+    remoteSelect(p),
+    qualitySelect(p),
+    h("div", { class: "row speed" },
+      h("span", { class: "small muted grow" }, linkText(p)),
+      h("button", { class: "small", disabled: !online || state.testing.has(p.id), onclick: () => runSpeedTest(p) }, "Test speed")));
+
   const more = h("details", {},
-    h("summary", {}, "What this device may do"),
+    h("summary", {}, "What else this device may do"),
     h("div", { class: "toggles" },
-      remoteSelect(p),
       permToggle(p, "clipboard", "Sync clipboard"),
       permToggle(p, "notifications", "Sync notifications"),
       permToggle(p, "files", "Accept files from it"),
@@ -158,6 +203,7 @@ function peerCard(p) {
           [OS_NAMES[p.os], p.kvm_active ? "Keyboard & mouse linked" : online ? "Connected" : "Offline"].filter(Boolean).join(" · ")))),
     status ? h("div", { class: "status" }, status) : null,
     actions,
+    screen,
     more);
   return card;
 }
@@ -361,12 +407,21 @@ function nextRemote() {
   if (dlg.open || !remoteQueue.length) return;
   const r = remoteQueue[0];
   $("#remote-name").textContent = r.name;
+  $("#remote-always-name").textContent = r.name;
+  $("#remote-always").checked = false;
   dlg.showModal();
 }
 function answerRemote(accept) {
   const r = remoteQueue.shift();
+  const always = $("#remote-always").checked;
   $("#dlg-remote").close();
-  if (r) invoke("answer_remote", { requestId: r.request_id, accept });
+  if (r) {
+    if (accept && always) {
+      const peer = state.peers.find((p) => p.id === r.peer_id);
+      if (peer?.permissions) updatePerms(peer, { remote_control: "AlwaysAllow" });
+    }
+    invoke("answer_remote", { requestId: r.request_id, accept });
+  }
   nextRemote();
 }
 $("#remote-allow").addEventListener("click", () => answerRemote(true));
@@ -413,8 +468,8 @@ async function renderPermissions() {
   const rows = [];
   if (mac) {
     rows.push(
-      row("Screen recording", s.screen_recording, "screen", "Lets other devices see this screen."),
-      row("Accessibility", s.accessibility, "accessibility", "Lets other devices control this computer, and the shared keyboard & mouse."));
+      macRow("screen", "Screen & System Audio Recording", s.screen_recording, "Lets other devices see this screen."),
+      macRow("accessibility", "Accessibility", s.accessibility, "Lets other devices control this computer, and the shared keyboard & mouse."));
   }
   if (mac) {
     rows.push(h("div", { class: "item" },
@@ -429,6 +484,32 @@ async function renderPermissions() {
   }
   if (!rows.length) rows.push(h("p", { class: "muted small" }, "Nothing else is needed on this computer."));
   $("#perms").replaceChildren(...rows);
+}
+
+// ---------------------------------------------------------------- macOS permissions
+// macOS remembers these per app build, and these builds aren't signed with a
+// fixed certificate, so after an update the switch can be on for the old
+// build only. "Fix" clears Tether's entry and asks again.
+const macFixed = new Set();
+
+function macRow(kind, label, ok, hint) {
+  let action;
+  if (ok) {
+    action = h("span", { class: "ok small" }, "Allowed");
+  } else if (macFixed.has(kind)) {
+    action = h("button", { class: "small primary", onclick: () => invoke("restart_app") }, "Restart Tether");
+    hint = "Switch Tether on in the list macOS opened, then restart Tether so it takes effect.";
+  } else {
+    action = h("button", { class: "small primary", onclick: async () => {
+      await call("fix_mac_permission", { kind });
+      macFixed.add(kind);
+      renderPermissions();
+    } }, "Fix");
+    hint += " Already switched on? macOS keeps this per app version: Fix asks again for this version.";
+  }
+  return h("div", { class: "item" },
+    h("div", { class: "grow" }, h("div", {}, label), h("div", { class: "small muted" }, hint)),
+    action);
 }
 
 // ---------------------------------------------------------------- firewall (Windows)
@@ -503,7 +584,10 @@ T.event.listen("agent", ({ payload: ev }) => {
     }
     case "viewing":
       state.pending.delete(ev.peer_id);
-      if (!ev.active && ev.reason && ev.reason !== "stopped" && ev.reason !== "viewer window closed") toast(ev.reason);
+      if (!ev.active && ev.reason && ev.reason !== "stopped" && ev.reason !== "viewer window closed") {
+        const mac = /screen recording|produced no frames/i.test(ev.reason);
+        toast(mac ? `${ev.reason}. On the Mac, open Tether → Settings and click Fix next to Screen Recording.` : ev.reason, mac ? 10000 : 3500);
+      }
       refresh();
       break;
     case "file_progress": {
