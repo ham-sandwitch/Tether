@@ -4,6 +4,17 @@ Each release's notes are taken from its section here and shown on the
 release page and in Tether's update banner. Write them for the person using
 Tether: what they'll notice, and anything they need to do.
 
+## 0.1.5
+
+**Update both computers to 0.1.5:** they won't connect to older versions. Installing the update on one and then the other through the banner is enough.
+
+- **Arrange screens.** Under **What else this device may do**, **Arrange screens…** shows both computers' monitors. Drag the other computer's screens to where they sit on your desk. The pointer then moves across wherever the screens touch, with any number of monitors of any size, and the other computer gets the same arrangement. Older left/right settings carry over.
+- **Natural shortcuts between Windows and Mac.** When a PC keyboard controls a Mac (or the other way round), Ctrl+C becomes ⌘C, Home/End jump to line ends, Ctrl+←/→ jumps words, Alt+Tab switches apps and Alt+F4 quits. This works both in the remote screen window and with shared keyboard & mouse. Choose **Exactly as typed** per device to turn it off.
+- **Scroll direction and pointer speed** can be set for each device that controls this computer.
+- **Copy and paste files.** Copy files or folders in Explorer or Finder, then paste them on the other computer. They are fetched in the background (progress is in Transfers) and Tether tells you when they're ready to paste. The size limit (500 MB by default) is in Settings.
+- **Drag files across (experimental).** With shared keyboard & mouse, drag files to the edge that leads to the other computer and drop them on the blue bar. The pointer moves across, and the files arrive in that computer's Tether downloads folder, shown in Explorer or Finder. Can be turned off in Settings.
+- **The pointer stays put while you drag.** Holding a mouse button no longer sends the pointer to the other computer, so moving windows and selecting text near the edge behave normally.
+
 ## 0.1.4
 
 - **Sharper picture when viewing a screen.** When the screen stops changing, Tether keeps refining it for a couple of seconds until it's sharp. Higher quality settings now sharpen faster and stay sharper while things move.
