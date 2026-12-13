@@ -4,7 +4,9 @@ Each release's notes are taken from its section here and shown on the
 release page and in Tether's update banner. Write them for the person using
 Tether: what they'll notice, and anything they need to do.
 
-## Unreleased
+## 0.1.10
+
+0.1.10 connects to 0.1.8 and 0.1.9, so you can update one computer at a time. Sound, media buttons and link sharing need both on 0.1.10.
 
 - Faster screen sharing: Tether now encodes on the computer's hardware video encoder (on a Mac, and on Windows PCs with NVIDIA, Intel or AMD graphics), and a Mac viewer decodes on it too. Computers without one keep using the previous encoder.
 - Smoother viewing on Wi-Fi: a lost network packet is now usually rebuilt instead of costing a full refresh of the picture.
