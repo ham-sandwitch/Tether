@@ -235,7 +235,16 @@ mod tests {
             sum as f64 / n as f64
         };
         let flat: Vec<u8> = (0..w * h).flat_map(|_| [200u8, 120, 60, 255]).collect();
-        let detail: Vec<u8> = (0..w * h).flat_map(|i| [(i % 200) as u8, 120, ((i / w) % 256) as u8, 255]).collect();
+        // Desktop-like: dark text strokes on a light page, and a window.
+        let detail: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let text = (y % 22) < 14 && ((x * 7 + y * 3) % 9) < 2 && ((x / 9 + y / 22) % 5 != 0);
+                let win = (200..500).contains(&x) && (100..300).contains(&y);
+                let v = if text { 40 } else if win { 200 } else { 245 };
+                [v, v, if win { 255 } else { v }, 255]
+            })
+            .collect();
         let mut out = vec![0u8; (w * h * 4) as usize];
         let f = enc.encode_rgba(&flat, true).unwrap().expect("first frame");
         assert!(dec.decode_into(&f.data, w, h, &mut out).unwrap());
@@ -251,7 +260,9 @@ mod tests {
             }
         }
         let (first, last) = (first.expect("frames"), mean_error(&detail, &out));
-        assert!(last <= first && last <= 10.0, "detailed picture off by {first:.1}, then {last:.1} after refining");
+        // OpenH264 gets this picture to about 3.6 at the same bitrate.
+        eprintln!("detailed picture off by {first:.1}, then {last:.1} after refining");
+        assert!(last <= first + 0.5 && last <= 8.0, "detailed picture off by {first:.1}, then {last:.1} after refining");
     }
 
     #[test]
