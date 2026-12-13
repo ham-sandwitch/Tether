@@ -376,10 +376,7 @@ fn handle_control(inner: &Arc<Inner>, s: &Arc<PeerSession>, m: Control) {
         }
         Control::RemoteAccepted { session, width, height } => remote::on_accepted(inner.clone(), s.clone(), session, width, height),
         Control::RemoteDenied { reason } => remote::stop_viewing_local(inner, s, Some(reason)),
-        Control::RemoteEnd { .. } => {
-            remote::stop_viewing_local(inner, s, Some("ended by the other device".into()));
-            remote::stop_hosting_session(inner, s, "ended by the viewer");
-        }
+        Control::RemoteEnd { session } => remote::on_remote_end(inner, s, session),
         Control::KeyframeRequest { .. } => remote::on_keyframe_request(s),
         Control::RemoteStats { lost_frames, .. } => remote::on_stats(s, lost_frames),
         Control::KvmEnter { edge, pos } => {

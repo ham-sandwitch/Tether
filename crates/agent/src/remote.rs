@@ -159,7 +159,10 @@ async fn run_viewer(
             c = chunks.recv() => {
                 let Some(c) = c else { break false };
                 if let Some((_, key, data)) = asm.push(c) {
-                    write_frame(&mut wr, &ToViewer::Frame { data, keyframe: key }).await?;
+                    // A failed write means the viewer window went away.
+                    if write_frame(&mut wr, &ToViewer::Frame { data, keyframe: key }).await.is_err() {
+                        break true;
+                    }
                 }
                 if asm.lost > lost_reported && last_kf_req.elapsed() > Duration::from_millis(500) {
                     lost_reported = asm.lost;
@@ -388,6 +391,19 @@ pub fn on_stats(s: &PeerSession, lost: u32) {
         let cur = h.bitrate.load(Ordering::SeqCst);
         let next = if lost > 0 { cur * 3 / 4 } else { cur + cur / 10 };
         h.bitrate.store(next.clamp(500_000, h.max_bitrate), Ordering::SeqCst);
+    }
+}
+
+/// The peer ended a session. Ignore ends for sessions that are already over
+/// (e.g. the host echoing our own end while we wait on a new request).
+pub fn on_remote_end(inner: &Arc<Inner>, s: &Arc<PeerSession>, session: u32) {
+    let viewing = s.view.lock().unwrap().as_ref().is_some_and(|h| h.session_id == Some(session));
+    if viewing {
+        stop_viewing_local(inner, s, Some("ended by the other device".into()));
+    }
+    let hosting = s.host.lock().unwrap().as_ref().is_some_and(|h| h.session_id == session);
+    if hosting {
+        stop_hosting_session(inner, s, "ended by the viewer");
     }
 }
 
