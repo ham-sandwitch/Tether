@@ -10,6 +10,10 @@ Tether links your Windows and Mac computers on the same network:
 - **Drag files across (experimental).** With shared keyboard & mouse, drag files to the screen edge that leads to the other computer and drop them on the blue bar that appears: the pointer moves across and the files arrive in its Tether downloads folder, shown in Explorer or Finder.
 - **Natural shortcuts.** Ctrl+C on a PC keyboard becomes ⌘C on the Mac (and back), along with word jumps, Home/End, Alt+Tab and Alt+F4. Scroll direction and pointer speed can be set per device.
 - **Wake-on-LAN and power actions.** Wake, lock, sleep, restart or shut down the other computer.
+- **Sound.** While you view the other computer, you hear what it plays (Windows, and macOS 14.6 or later, which asks for System Audio Recording the first time). Either end can turn it off in Settings.
+- **Media and links.** A device card has play/pause, skip and volume buttons for the other computer, and a box that opens a link in its browser or puts text on its clipboard.
+- **Privacy mode.** **Cover its screen while I view it** on a Windows PC's card blacks out that PC's own monitors while you view it; you still see and control its desktop (Windows 10 2004 or later).
+- **Recording.** **Record what I view** on a device card saves each viewing session as an MP4 in `Recordings` in the downloads folder.
 
 Each feature can be turned on or off separately for each paired device. Remote control asks first by default. To skip the question for a device you trust, tick **Always allow … without asking** in the request, or set **May view & control this computer** to **Always allow** on its card.
 
@@ -17,11 +21,13 @@ Each feature can be turned on or off separately for each paired device. Remote c
 
 **Screen size.** **Fit to window** streams at exactly the size of the viewer window (it adjusts a moment after you resize it), so the picture is scaled once, on the other computer, and never again. **Actual size** shows every pixel of the other screen as one pixel here; push the pointer against the window's edge to scroll. H.264 stores colour at half resolution, so thin coloured text can look a little soft even at full quality. Screens wider than 3840 pixels (5K and up) are streamed at 3840 wide.
 
+**Shared keyboard and mouse hotkeys.** Ctrl+Alt+L locks the pointer to this computer (again to unlock). Ctrl+Alt+F2 jumps to the other computer; Ctrl+Alt+F1 or Ctrl+Alt+Esc comes back. Settings can require Shift or Ctrl to cross, keep the corners from crossing, and stop crossing while a full-screen app is in front (on by default). Settings can also run a command when the other computer takes over this one and when it hands back, and keep this screen on while it is viewed or controlled (on by default).
+
 **Several screens.** When the other computer has more than one screen, the viewer window shows a bar under the picture with a button for each; click one to switch. The window title names the screen being shown.
 
 **Pointer.** The other computer's pointer isn't drawn into the picture: you see your own, which moves without waiting for the network.
 
-**Speed.** Each frame is cut into horizontal stripes, encoded side by side on several cores and decoded the same way at the other end; stripes that didn't change aren't encoded or sent. `cargo run --release -p tether-codec --example pipeline -- 2940 1912` times the encoder and decoder at a given size.
+**Speed.** Each frame is cut into horizontal stripes, encoded side by side and decoded the same way at the other end; stripes that didn't change aren't encoded or sent. Each stripe uses the hardware encoder when there is one (VideoToolbox on a Mac, in low-latency mode; Media Foundation on Windows: NVENC, Quick Sync or AMF), and OpenH264 otherwise. A Mac viewer also decodes on VideoToolbox. Set `TETHER_SOFTWARE_VIDEO=1` to force OpenH264. Every 8 video datagrams carry one parity datagram, so one lost datagram in 8 is rebuilt instead of costing a keyframe. `cargo run --release -p tether-codec --example pipeline -- 2940 1912` times the encoder and decoder at a given size.
 
 ## How it works
 
@@ -36,7 +42,9 @@ crates/
   system     Wake-on-LAN, lock/sleep/restart/shutdown
   notify     notification listener (Windows) / Notification Center reader (macOS), toasts
   capture    screen capture: xcap (ScreenCaptureKit on macOS, DXGI/WGC on Windows)
-  codec      H.264 encode/decode (OpenH264), in parallel stripes
+  codec      H.264 encode/decode in parallel stripes, MP4 recording
+  hwcodec    hardware H.264 (VideoToolbox, Media Foundation); no C build step
+  audio      system sound capture (loopback) and playback (cpal)
   input      input injection (SendInput / CGEvent) and physical key maps
   viewer     the remote-desktop window (winit + softbuffer), run as a child process
   kvm        global input hooks and edge-crossing logic
@@ -112,12 +120,13 @@ Devices find each other with mDNS (`_tether._udp`) and, because routers and OS m
 
 - **Notification reading on macOS is best effort.** macOS has no public API for reading other apps' notifications, so Tether reads Notification Center's own database. That needs Full Disk Access, and a macOS update may break it. Showing notifications that come from the other computer works normally.
 - **Notification reading on Windows needs package identity.** `UserNotificationListener` only works for packaged apps. The `.msi` and `.exe` installers don't have package identity, so with them the app reports that notification reading is unavailable. Everything else works, including showing notifications from the Mac. Shipping an MSIX, or a sparse package alongside the installer, is the next packaging step.
-- **H.264 encoding is software-only.** Tether uses OpenH264, spread over several cores in stripes. Hardware encoders (Media Foundation, VideoToolbox) would cut the delay further and can plug in behind the `VideoEncoder` trait.
+- **Hardware video needs a hardware encoder.** Windows PCs without NVENC, Quick Sync or AMF, and virtual machines, use OpenH264 in stripes. Windows viewers still decode with OpenH264.
 - **H.264 patent licensing.** OpenH264 is compiled from source here, and Cisco's royalty-free H.264 patent coverage only applies to Cisco's own prebuilt binaries. Check this before distributing builds publicly. Alternatives are loading Cisco's binary at runtime (the `openh264` crate's `libloading` feature) or using the OS hardware encoders.
 - **Controlling a Mac needs Accessibility.** Without it macOS ignores remote input. Tether now says so in the viewer's title and on the Mac, with a **Fix** button.
 - **Reserved shortcuts stay local.** While viewing, shortcuts the local OS reserves (Cmd+Tab, the Windows key, Ctrl+Alt+Del) act on the local computer. On Windows, the UAC secure desktop cannot be controlled remotely.
 - **Shared keyboard and mouse.** Only one linked device at a time. The return hotkey is Ctrl+Alt+Esc. The pointer crosses only where the arranged screens touch, as between monitors of one computer. Screen sizes are in each system's own pointer units, so a Mac's screen can look smaller than it is next to a high-resolution PC monitor.
-- **No audio.** Remote desktop has no audio.
+- **Sound from a Mac needs macOS 14.6.** Earlier versions have no way to capture system sound. Sound goes uncompressed (about 1.5 Mbit/s), which is fine on a LAN.
+- **Privacy mode is Windows-only.** macOS has no way to hide a window from screen capture that recent versions respect.
 - **Dragging across.** While a mouse button is held, the pointer stays on this computer's screens (as when moving a window between monitors); only files dropped on the edge bar go across. They land in the downloads folder rather than in the app under the pointer.
 - **Pasting files.** Files copied on the other computer can be pasted once they have arrived; the Transfers tab shows progress. More than 2,000 files in one copy are not offered. Use Send files for very large copies.
 - **LAN only.** There is no internet relay yet (see "Internet access later" above).

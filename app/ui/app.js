@@ -304,6 +304,21 @@ function kvmRow(p) {
       on ? "Arrange screens…" : "Set up…"));
 }
 
+// A link opens in the other computer's browser; other text lands on its clipboard.
+function shareRow(p, online) {
+  const input = h("input", { placeholder: "Link or text to send", disabled: !online });
+  const send = async () => {
+    const v = input.value.trim();
+    if (!v) return;
+    const link = /^https?:\/\/\S+$/i.test(v);
+    await call("share", { peerId: p.id, item: link ? { Link: v } : { Text: v } },
+      link ? `Opening the link on ${p.name}` : `Text copied on ${p.name}`);
+    input.value = "";
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+  return h("div", { class: "row" }, input, h("button", { class: "small", disabled: !online, onclick: send }, "Send"));
+}
+
 function peerCard(p) {
   const online = p.online;
   const status = state.pending.get(p.id) || "";
@@ -345,6 +360,8 @@ function peerCard(p) {
   const screen = group("When I view it", "g-view",
     qualitySelect(p),
     viewSizeSelect(p),
+    permToggle(p, "view_privacy", "Cover its screen while I view it (Windows PCs)"),
+    permToggle(p, "view_record", "Record what I view (saved to Recordings in the downloads folder)"),
     h("div", { class: "row speed" },
       h("span", { class: "small muted grow" }, linkText(p)),
       h("button", { class: "small", disabled: !online || state.testing.has(p.id), onclick: () => runSpeedTest(p) }, "Test speed")));
@@ -362,6 +379,14 @@ function peerCard(p) {
         remoteSelect(p),
         permToggle(p, "invert_scroll", "Reverse scrolling"),
         pointerSpeedSelect(p)),
+      group("Media and links", "g-media",
+        h("div", { class: "row buttons" },
+          ...[["MediaTrackPrevious", "⏮", "Previous track"], ["MediaPlayPause", "⏯", "Play or pause"], ["MediaTrackNext", "⏭", "Next track"],
+              ["AudioVolumeDown", "🔉", "Volume down"], ["AudioVolumeUp", "🔊", "Volume up"], ["AudioVolumeMute", "🔇", "Mute"]]
+            .map(([key, label, title]) => h("button", { class: "small", title, disabled: !online,
+              onclick: () => call("share", { peerId: p.id, item: { MediaKey: key } }) }, label))),
+        shareRow(p, online),
+        permToggle(p, "media", "May control media and volume here")),
       group("Power", "g-power",
         permToggle(p, "system_actions", "May lock / sleep / restart"),
         h("div", { class: "row buttons" },
@@ -593,6 +618,13 @@ function renderBanners() {
         renderBanners();
       } }, state.macAccessFixing ? "Open again" : "Fix")));
   }
+  if (state.audioSilent) {
+    box.append(h("div", { class: "banner info" },
+      h("span", { class: "grow" }, "Your other device is getting only silence from this Mac. If sound is playing, switch Tether on under System Audio Recording in Privacy & Security."),
+      h("div", { class: "row" },
+        h("button", { class: "small primary", onclick: () => call("open_privacy_settings", { pane: "screen" }) }, "Open settings"),
+        h("button", { class: "small ghost", onclick: () => { state.audioSilent = false; renderBanners(); } }, "Dismiss"))));
+  }
   if (state.firewallOk === false && !state.firewallDismissed) {
     box.append(h("div", { class: "banner info" },
       h("span", {}, "Windows Firewall may block your other devices from finding this PC."),
@@ -646,6 +678,14 @@ function fillSettings() {
   f.muted_apps.value = s.muted_apps.join("\n");
   f.clipboard_files_max_mb.value = String(s.clipboard_files_max_mb ?? 500);
   f.drag_files.checked = s.drag_files ?? true;
+  f.kvm_cross_modifier.value = s.kvm_cross_modifier ?? "none";
+  f.kvm_block_corners.checked = s.kvm_block_corners ?? false;
+  f.kvm_fullscreen_guard.checked = s.kvm_fullscreen_guard ?? true;
+  f.keep_awake.checked = s.keep_awake ?? true;
+  f.share_audio.checked = s.share_audio ?? true;
+  f.play_remote_audio.checked = s.play_remote_audio ?? true;
+  f.on_kvm_enter.value = s.on_kvm_enter ?? "";
+  f.on_kvm_leave.value = s.on_kvm_leave ?? "";
 }
 $("#settings").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -654,6 +694,14 @@ $("#settings").addEventListener("submit", async (e) => {
     ...state.settings,
     clipboard_files_max_mb: Number(f.clipboard_files_max_mb.value),
     drag_files: f.drag_files.checked,
+    kvm_cross_modifier: f.kvm_cross_modifier.value,
+    kvm_block_corners: f.kvm_block_corners.checked,
+    kvm_fullscreen_guard: f.kvm_fullscreen_guard.checked,
+    keep_awake: f.keep_awake.checked,
+    share_audio: f.share_audio.checked,
+    play_remote_audio: f.play_remote_audio.checked,
+    on_kvm_enter: f.on_kvm_enter.value.trim(),
+    on_kvm_leave: f.on_kvm_leave.value.trim(),
     device_name: f.device_name.value.trim(),
     download_dir: f.download_dir.value.trim(),
     remote_fps: Number(f.remote_fps.value),
@@ -839,6 +887,16 @@ T.event.listen("agent", ({ payload: ev }) => {
       break;
     case "kvm":
       refresh();
+      break;
+    case "shared":
+      toast(ev.what === "link" ? `${ev.name} opened a link: ${ev.text}` : `${ev.name} sent text, now on the clipboard: ${ev.text}`, 5000);
+      break;
+    case "audio_silent":
+      state.audioSilent = true;
+      renderBanners();
+      break;
+    case "kvm_locked":
+      toast(ev.locked ? "Pointer locked to this computer (Ctrl+Alt+L to unlock)" : "Pointer unlocked");
       break;
     case "error":
       toast(ev.message, 6000);

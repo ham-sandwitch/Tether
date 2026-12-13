@@ -517,6 +517,8 @@ impl VideoDecoder for H264Decoder {
 
 mod striped;
 pub use striped::{StripedDecoder, StripedEncoder};
+mod record;
+pub use record::Recorder;
 
 /// Suggested starting bitrate for a resolution at `fps`.
 pub fn default_bitrate(width: u32, height: u32, fps: u32) -> u32 {

@@ -32,6 +32,8 @@ pub struct HostHandle {
     resize: Arc<Mutex<Option<(u32, u32)>>>,
     /// The viewer asked for another screen.
     switch: Arc<Mutex<Option<u32>>>,
+    /// Privacy mode's cover over this computer's screens, while asked for.
+    pub privacy: Arc<Mutex<Option<tether_system::PrivacyCover>>>,
 }
 
 /// What the viewer asks for: the user's quality choice for this device, or
@@ -137,6 +139,12 @@ pub async fn request(inner: &Arc<Inner>, peer_id: &str, display: Option<u32>) ->
 }
 
 pub fn on_accepted(inner: Arc<Inner>, s: Arc<PeerSession>, session_id: u32, width: u32, height: u32) {
+    if inner.permissions(&s.peer_id).view_privacy {
+        let (i, p) = (inner.clone(), s.peer_id.clone());
+        inner.rt.spawn(async move {
+            let _ = crate::share::send(&i, &p, tether_proto::ShareItem::Privacy(true)).await;
+        });
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     let (notes_tx, notes_rx) = mpsc::unbounded_channel();
     let (stop, reason, notify_peer) = {
@@ -214,6 +222,22 @@ async fn run_viewer(
         }
     });
 
+    // Save the session to a file, if asked to on this device's card.
+    let recorder = if inner.permissions(&s.peer_id).view_record {
+        let name: String = s.name().chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let path = inner.settings.lock().unwrap().download_dir.join("Recordings").join(format!("{name} {stamp}.mp4"));
+        match tether_codec::Recorder::start(&path) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                inner.emit(AgentEvent::Error { message: format!("could not start recording: {e:#}") });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut asm = FrameAssembler::default();
     let mut lost_reported = 0u32;
     let mut last_kf_req = Instant::now() - Duration::from_secs(10);
@@ -224,6 +248,9 @@ async fn run_viewer(
             c = chunks.recv() => {
                 let Some(c) = c else { break false };
                 if let Some((_, key, data)) = asm.push(c) {
+                    if let Some(r) = &recorder {
+                        r.push(&data);
+                    }
                     // A failed write means the viewer window went away.
                     if write_frame(&mut wr, &ToViewer::Frame { data, keyframe: key }).await.is_err() {
                         break true;
@@ -270,6 +297,13 @@ async fn run_viewer(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let _ = child.start_kill();
+    if let Some(r) = recorder {
+        match tokio::task::spawn_blocking(move || r.finish()).await {
+            Ok(Ok(path)) => inner.emit(AgentEvent::Reveal { path: path.display().to_string() }),
+            Ok(Err(e)) => inner.emit(AgentEvent::Error { message: format!("recording not saved: {e:#}") }),
+            Err(_) => {}
+        }
+    }
     Ok(())
 }
 
@@ -436,6 +470,8 @@ fn host_loop(
     max_kbps: u32,
 ) -> Result<()> {
     let (mut source, frame) = open_screen(inner, display, fps)?;
+    // The screen stays on while someone is looking at it.
+    let _awake = inner.settings.lock().unwrap().keep_awake.then(|| tether_system::keep_awake("Tether: screen is being shared")).flatten();
     let (w, h) = fit_size(frame.width, frame.height, max_w, max_h);
     // The viewer's limit (from its quality setting or speed test), else a
     // generous default for the resolution. Start at half and climb.
@@ -450,6 +486,9 @@ fn host_loop(
     let bitrate = Arc::new(AtomicU32::new(start));
     let resize = Arc::new(Mutex::new(None));
     let switch = Arc::new(Mutex::new(None));
+    // Dropped with this loop, so the cover never outlives the session.
+    let privacy: Arc<Mutex<Option<tether_system::PrivacyCover>>> = Arc::new(Mutex::new(None));
+    let _privacy_owner = ClearOnDrop(privacy.clone());
     *s.host.lock().unwrap() = Some(HostHandle {
         session_id,
         geometry: source.geometry(),
@@ -461,8 +500,11 @@ fn host_loop(
         fps,
         resize: resize.clone(),
         switch: switch.clone(),
+        privacy: privacy.clone(),
     });
     s.send(Control::RemoteAccepted { session: session_id, width: w, height: h })?;
+    // Sound goes with the picture, for as long as this loop runs.
+    let _audio = (inner.backends.audio && inner.settings.lock().unwrap().share_audio).then(|| share_audio(inner, s)).flatten();
     inner.emit(AgentEvent::Hosting { peer_id: s.peer_id.clone(), name: s.name(), active: true });
     inner.emit(AgentEvent::PeersChanged);
     let mut current = source.info().id;
@@ -541,7 +583,9 @@ fn host_loop(
             let out = enc.encode(&img)?;
             if let Some(out) = out {
                 n = n.wrapping_add(1);
-                for c in chunk_frame(session_id, n, out.keyframe, &out.data) {
+                let chunks = chunk_frame(session_id, n, out.keyframe, &out.data);
+                let parity = tether_proto::parity_chunks(&chunks);
+                for c in chunks.into_iter().chain(parity) {
                     let bytes = bytes::Bytes::from(tether_proto::encode(&c)?);
                     match s.conn.send_datagram(bytes) {
                         Ok(()) => {}
@@ -565,6 +609,145 @@ fn host_loop(
         }
     }
     Ok(())
+}
+
+/// Clears the privacy cover when the hosting loop ends, however it ends.
+struct ClearOnDrop(Arc<Mutex<Option<tether_system::PrivacyCover>>>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+/// The viewer turned privacy mode on or off.
+pub fn on_privacy(s: &Arc<PeerSession>, on: bool) {
+    let Some(cell) = s.host.lock().unwrap().as_ref().map(|h| h.privacy.clone()) else { return };
+    if !on {
+        *cell.lock().unwrap() = None;
+        return;
+    }
+    if cell.lock().unwrap().is_some() {
+        return;
+    }
+    let msg = format!("This computer is being used from {}. Tether will uncover the screen when they finish.", s.name());
+    match tether_system::cover_screens(&msg) {
+        Ok(c) => *cell.lock().unwrap() = Some(c),
+        Err(e) => {
+            tracing::info!("privacy mode: {e:#}");
+            let _ = s.send(Control::RemoteStatus { session: s.host.lock().unwrap().as_ref().map_or(0, |h| h.session_id), note: Some(format!("privacy mode is off: {e}")) });
+        }
+    }
+}
+
+/// Sends this computer's sound to the viewer until dropped.
+struct AudioShare {
+    capture: Arc<Mutex<Option<tether_audio::Capture>>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for AudioShare {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        *self.capture.lock().unwrap() = None;
+    }
+}
+
+/// Start sending this computer's sound to the viewer. Capture starts on its
+/// own thread, so a slow start (or a permission prompt) never holds up the
+/// picture.
+fn share_audio(inner: &Arc<Inner>, s: &Arc<PeerSession>) -> Option<AudioShare> {
+    let share = AudioShare { capture: Arc::new(Mutex::new(None)), stopped: Arc::new(AtomicBool::new(false)) };
+    let (cell, stopped) = (share.capture.clone(), share.stopped.clone());
+    let (rt, conn) = (inner.rt.clone(), s.conn.clone());
+    let mut silence = SilenceWatch::new(inner.clone());
+    std::thread::Builder::new()
+        .name("tether-audio-share".into())
+        .spawn(move || {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<tether_audio::Block>(32);
+            let capture = match tether_audio::start_capture(move |b| {
+                silence.push(&b);
+                // Drop sound rather than build up delay if the network falls behind.
+                let _ = tx.try_send(b);
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::info!("not sharing sound: {e:#}");
+                    return;
+                }
+            };
+            if stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            *cell.lock().unwrap() = Some(capture);
+            rt.spawn(async move {
+                let Ok(mut w) = tether_net::transport::open_uni(&conn, tether_proto::StreamKind::Audio).await else { return };
+                while let Some(b) = rx.recv().await {
+                    let p = tether_proto::AudioPacket { rate: b.rate, channels: b.channels, samples: b.samples };
+                    if write_frame(&mut w, &p).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = w.finish();
+            });
+        })
+        .ok()?;
+    Some(share)
+}
+
+/// macOS hands an app without the System Audio Recording permission pure
+/// digital silence instead of an error. Real output is almost never exactly
+/// zero for long, so after [`SilenceWatch::LIMIT_SECS`] of nothing but zeros
+/// warn once per run (the UI offers the settings pane).
+struct SilenceWatch {
+    inner: Option<Arc<Inner>>,
+    seconds: f64,
+}
+
+static SILENCE_WARNED: AtomicBool = AtomicBool::new(false);
+
+impl SilenceWatch {
+    const LIMIT_SECS: f64 = 15.0;
+
+    fn new(inner: Arc<Inner>) -> Self {
+        let watch = cfg!(target_os = "macos") && !SILENCE_WARNED.load(Ordering::SeqCst);
+        Self { inner: watch.then_some(inner), seconds: 0.0 }
+    }
+
+    fn push(&mut self, b: &tether_audio::Block) {
+        let Some(inner) = &self.inner else { return };
+        if b.samples.iter().any(|&v| v != 0) {
+            self.inner = None;
+            return;
+        }
+        self.seconds += b.samples.len() as f64 / (b.rate.max(1) as f64 * b.channels.max(1) as f64);
+        if self.seconds >= Self::LIMIT_SECS {
+            if !SILENCE_WARNED.swap(true, Ordering::SeqCst) {
+                tracing::warn!("sound capture has been silent for {} s; System Audio Recording may be off", Self::LIMIT_SECS);
+                inner.emit(AgentEvent::AudioSilent);
+            }
+            self.inner = None;
+        }
+    }
+}
+
+/// Play sound the host sends while we view it.
+pub async fn play_audio(inner: &Arc<Inner>, s: &Arc<PeerSession>, mut r: quinn::RecvStream) {
+    let viewing = s.view.lock().unwrap().is_some();
+    if !viewing || !inner.backends.audio || !inner.settings.lock().unwrap().play_remote_audio {
+        return;
+    }
+    let player = match tokio::task::spawn_blocking(tether_audio::Player::new).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            tracing::info!("can't play the other computer's sound: {e:#}");
+            return;
+        }
+        Err(_) => return,
+    };
+    while let Ok(Some(p)) = read_frame::<_, tether_proto::AudioPacket>(&mut r).await {
+        player.push(&tether_audio::Block { rate: p.rate, channels: p.channels, samples: p.samples });
+    }
 }
 
 /// The frame at `w × h`, and the original when that took scaling.

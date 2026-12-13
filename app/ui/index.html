@@ -88,6 +88,28 @@
           <textarea name="muted_apps" rows="3" placeholder="Slack&#10;Mail"></textarea>
         </label>
         <label class="check"><input type="checkbox" name="drag_files" /> Drag files to a screen edge to send them to the other computer (experimental, with shared keyboard &amp; mouse)</label>
+        <fieldset class="group">
+          <legend>Shared keyboard &amp; mouse</legend>
+          <p class="muted small">Ctrl+Alt+L locks the pointer to this computer (press again to unlock). Ctrl+Alt+F2 jumps to the other computer; Ctrl+Alt+F1 or Ctrl+Alt+Esc comes back.</p>
+          <label>Cross to the other computer
+            <select name="kvm_cross_modifier">
+              <option value="none">Whenever the pointer reaches the edge</option>
+              <option value="shift">Only while Shift is held</option>
+              <option value="ctrl">Only while Ctrl is held</option>
+            </select>
+          </label>
+          <label class="check"><input type="checkbox" name="kvm_block_corners" /> Don't cross at screen corners</label>
+          <label class="check"><input type="checkbox" name="kvm_fullscreen_guard" /> Don't cross while a full-screen app (game, video, slideshow) is in front</label>
+          <label>When the other computer takes over this one, run
+            <input name="on_kvm_enter" placeholder="Optional command" />
+          </label>
+          <label>When it hands back, run
+            <input name="on_kvm_leave" placeholder="Optional command" />
+          </label>
+        </fieldset>
+        <label class="check"><input type="checkbox" name="share_audio" /> Send this computer's sound when another computer views its screen (on a Mac, needs macOS 14.6 or later)</label>
+        <label class="check"><input type="checkbox" name="play_remote_audio" /> Play the other computer's sound while viewing it</label>
+        <label class="check"><input type="checkbox" name="keep_awake" /> Keep this screen on while another computer views or controls it</label>
         <label class="check"><input type="checkbox" id="autostart" /> Start Tether when I log in</label>
         <label class="check"><input type="checkbox" id="auto-update" /> Check for new versions every day</label>
         <div class="row"><button class="primary" type="submit">Save</button><span id="saved" class="muted small"></span></div>

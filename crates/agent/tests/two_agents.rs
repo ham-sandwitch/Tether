@@ -89,6 +89,7 @@ fn backends(f: &Fakes) -> Backends {
             Ok(())
         }),
         kvm_hook: false,
+        audio: false,
         can_inject: Arc::new(move || !no_inject.load(std::sync::atomic::Ordering::SeqCst)),
     }
 }

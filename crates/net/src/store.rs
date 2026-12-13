@@ -52,6 +52,8 @@ pub struct Permissions {
     pub files: bool,
     pub system_actions: bool,
     pub kvm: bool,
+    /// May this peer play, pause and skip media and change the volume here?
+    pub media: bool,
     /// Shortcuts when this computer's keyboard controls the peer.
     pub shortcuts: Shortcuts,
     /// When the peer controls this computer: reverse its scroll direction.
@@ -70,6 +72,12 @@ pub struct Permissions {
     /// When viewing *this peer's* screen: fit it to the window or show it
     /// pixel for pixel.
     pub view_size: ViewSize,
+    /// When viewing *this peer's* screen: cover its own screens meanwhile
+    /// (privacy mode; Windows hosts only).
+    pub view_privacy: bool,
+    /// When viewing *this peer's* screen: save it to an MP4 in the
+    /// downloads folder's Recordings.
+    pub view_record: bool,
 }
 
 impl Default for Permissions {
@@ -81,6 +89,7 @@ impl Default for Permissions {
             files: true,
             system_actions: false,
             kvm: false,
+            media: true,
             shortcuts: Shortcuts::Natural,
             invert_scroll: false,
             pointer_speed: 100,
@@ -88,6 +97,8 @@ impl Default for Permissions {
             layout: None,
             view_quality_kbps: 0,
             view_size: ViewSize::Fit,
+            view_privacy: false,
+            view_record: false,
         }
     }
 }

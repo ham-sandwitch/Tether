@@ -93,6 +93,11 @@ async fn system_action(agent: State<'_, Agent>, peer_id: String, action: SystemA
 }
 
 #[tauri::command]
+async fn share(agent: State<'_, Agent>, peer_id: String, item: tether_proto::ShareItem) -> CmdResult<()> {
+    agent.share(&peer_id, item).await.map_err(err)
+}
+
+#[tauri::command]
 async fn wake(agent: State<'_, Agent>, peer_id: String) -> CmdResult<()> {
     agent.wake(&peer_id).await.map_err(err)
 }
@@ -619,6 +624,7 @@ fn main() {
             set_permissions,
             send_files,
             system_action,
+            share,
             wake,
             start_remote,
             stop_remote,

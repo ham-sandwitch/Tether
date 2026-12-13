@@ -4,7 +4,7 @@ members = ["crates/*", "app/src-tauri"]
 default-members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 rust-version = "1.80"
 
@@ -20,6 +20,7 @@ tether-codec = { path = "crates/codec" }
 tether-input = { path = "crates/input" }
 tether-kvm = { path = "crates/kvm" }
 tether-viewer = { path = "crates/viewer" }
+tether-hwcodec = { path = "crates/hwcodec" }
 tether-agent = { path = "crates/agent" }
 
 [profile.release]
