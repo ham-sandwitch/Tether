@@ -4,6 +4,12 @@ Each release's notes are taken from its section here and shown on the
 release page and in Tether's update banner. Write them for the person using
 Tether: what they'll notice, and anything they need to do.
 
+## 0.1.7
+
+- Device cards now use the window's full width. With two or more devices they sit side by side when there's room.
+- Each device's settings are grouped under short headings (When I view it, Sharing, When it uses this computer, Power), and every label fits on one line.
+- Nothing else changed: your settings carry over, and 0.1.7 works with 0.1.6 on the other computer.
+
 ## 0.1.6
 
 **Update both computers to 0.1.6:** they won't connect to 0.1.5.

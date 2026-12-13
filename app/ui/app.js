@@ -91,7 +91,7 @@ function shortcutsSelect(peer) {
   sel.value = peer.permissions.shortcuts || "Natural";
   sel.addEventListener("change", () => updatePerms(peer, { shortcuts: sel.value }));
   return h("label", { title: "Natural turns Windows shortcuts into their Mac equivalents and back: Ctrl+C becomes ⌘C, Home becomes ⌘←, Alt+Tab becomes ⌘Tab." },
-    "Shortcuts when I control it", sel);
+    "Shortcuts", sel);
 }
 
 function pointerSpeedSelect(peer) {
@@ -99,7 +99,7 @@ function pointerSpeedSelect(peer) {
     h("option", { value: String(v) }, v === 100 ? "Normal" : `${v}%`)));
   sel.value = String(peer.permissions.pointer_speed || 100);
   sel.addEventListener("change", () => updatePerms(peer, { pointer_speed: Number(sel.value) }));
-  return h("label", {}, "Pointer speed when it controls this computer", sel);
+  return h("label", {}, "Pointer speed", sel);
 }
 
 function remoteSelect(peer) {
@@ -109,7 +109,7 @@ function remoteSelect(peer) {
     h("option", { value: "Deny" }, "Never"));
   sel.value = peer.permissions.remote_control;
   sel.addEventListener("change", () => updatePerms(peer, { remote_control: sel.value }));
-  return h("label", {}, "May view & control this computer", sel);
+  return h("label", {}, "May view & control", sel);
 }
 
 const QUALITIES = [
@@ -118,7 +118,7 @@ const QUALITIES = [
   [10000, "Balanced · 10 Mbit/s"],
   [25000, "High · 25 Mbit/s"],
   [50000, "Very high · 50 Mbit/s"],
-  [100000, "Maximum · 100 Mbit/s (fast home network)"],
+  [100000, "Maximum · 100 Mbit/s"],
 ];
 
 function viewSizeSelect(peer) {
@@ -128,7 +128,7 @@ function viewSizeSelect(peer) {
   sel.value = peer.permissions.view_size || "Fit";
   sel.addEventListener("change", () => updatePerms(peer, { view_size: sel.value }));
   return h("label", { title: "Actual size shows every pixel of the other screen as one pixel here. Push the pointer against the window's edge to scroll." },
-    "Screen size when I view it", sel);
+    "Size", sel);
 }
 
 function qualitySelect(peer) {
@@ -136,7 +136,7 @@ function qualitySelect(peer) {
   sel.value = String(peer.permissions.view_quality_kbps || 0);
   if (sel.value !== String(peer.permissions.view_quality_kbps || 0)) sel.value = "0";
   sel.addEventListener("change", () => updatePerms(peer, { view_quality_kbps: Number(sel.value) }));
-  return h("label", {}, "Screen quality when I view it", sel);
+  return h("label", { title: "Maximum suits a fast home network. Auto picks from the last speed test." }, "Quality", sel);
 }
 
 function fmtMbps(v) {
@@ -298,7 +298,7 @@ function kvmRow(p) {
   const on = p.permissions.kvm && (p.permissions.layout || p.permissions.kvm_edge);
   const ready = p.online && frames(p.displays).length > 0;
   return h("div", { class: "row" },
-    h("span", { class: "grow" }, "Share keyboard & mouse", h("span", { class: "small muted" }, on ? " · On" : " · Off")),
+    h("span", { class: "grow" }, "Keyboard & mouse", h("span", { class: "small muted" }, on ? " · On" : " · Off")),
     h("button", { class: "small", disabled: !ready, title: ready ? "" : "Connect to it first", onclick: () => openArrange(p) },
       on ? "Arrange screens…" : "Set up…"));
 }
@@ -338,8 +338,10 @@ function peerCard(p) {
         state.reconnecting.has(p.id) ? "Connecting…" : "Reconnect"),
       h("button", { class: "small ghost", onclick: () => openManual(p.last_addr) }, "Connect by address…")));
 
-  const screen = h("div", { class: "toggles" },
-    remoteSelect(p),
+  const group = (title, cls, ...rows) => h("section", { class: `group ${cls}` },
+    h("h4", {}, title), h("div", { class: "toggles" }, ...rows));
+
+  const screen = group("When I view it", "g-view",
     qualitySelect(p),
     viewSizeSelect(p),
     h("div", { class: "row speed" },
@@ -348,20 +350,23 @@ function peerCard(p) {
 
   const more = h("details", {},
     h("summary", {}, "What else this device may do"),
-    h("div", { class: "toggles" },
-      permToggle(p, "clipboard", "Sync clipboard"),
-      permToggle(p, "notifications", "Sync notifications"),
-      permToggle(p, "files", "Accept files from it"),
-      permToggle(p, "system_actions", "May lock / sleep / restart this computer"),
-      kvmRow(p),
-      shortcutsSelect(p),
-      permToggle(p, "invert_scroll", "Reverse scrolling when it controls this computer"),
-      pointerSpeedSelect(p),
-      h("div", { class: "row" },
-        h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Restart") }, "Restart it"),
-        h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Shutdown") }, "Shut it down"),
-        h("button", { class: "small danger", onclick: () => unpair(p) }, "Unpair")),
-    ));
+    h("div", { class: "groups" },
+      group("Sharing", "g-share",
+        permToggle(p, "clipboard", "Clipboard"),
+        permToggle(p, "notifications", "Notifications"),
+        permToggle(p, "files", "Accept files"),
+        kvmRow(p),
+        shortcutsSelect(p)),
+      group("When it uses this computer", "g-host",
+        remoteSelect(p),
+        permToggle(p, "invert_scroll", "Reverse scrolling"),
+        pointerSpeedSelect(p)),
+      group("Power", "g-power",
+        permToggle(p, "system_actions", "May lock / sleep / restart"),
+        h("div", { class: "row buttons" },
+          h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Restart") }, "Restart it"),
+          h("button", { class: "small", disabled: !online, onclick: () => confirmAction(p, "Shutdown") }, "Shut it down"),
+          h("button", { class: "small danger", onclick: () => unpair(p) }, "Unpair")))));
 
   const card = h("div", { class: "card", "data-peer": p.id },
     h("div", { class: "card-head" },

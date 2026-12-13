@@ -67,10 +67,11 @@ button.ghost { background: transparent; }
 button.danger { color: var(--bad); }
 button.small { padding: 4px 9px; font-size: 12px; }
 
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; }
 .card {
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 14px; display: flex; flex-direction: column; gap: 10px; transition: border-color .15s, box-shadow .15s;
+  container-type: inline-size; min-width: 0;
 }
 .card.drop { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
 .card-head { display: flex; align-items: center; gap: 10px; }
@@ -80,11 +81,26 @@ button.small { padding: 4px 9px; font-size: 12px; }
 .dot.on { background: var(--good); }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
-.toggles { display: grid; gap: 6px; margin-top: 8px; font-size: 13px; }
-.toggles label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.toggles select { font: inherit; padding: 2px 4px; }
+.group h4 { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.toggles { display: grid; gap: 6px; margin-top: 6px; font-size: 13px; }
+.toggles > label, .toggles > .row:not(.speed):not(.buttons) {
+  display: grid; grid-template-columns: minmax(0, 1fr) 220px; align-items: center; gap: 12px; min-height: 28px;
+}
+.toggles > label > input[type=checkbox], .toggles > .row > button { justify-self: end; }
+.toggles select { font: inherit; padding: 3px 4px; width: 100%; min-width: 0; }
+.toggles .buttons { gap: 6px; flex-wrap: wrap; }
+.groups { display: grid; gap: 14px; margin-top: 10px; }
+@container (min-width: 700px) {
+  .groups { grid-template-columns: 1fr 1fr; column-gap: 28px; align-items: start; }
+  .groups .g-share { grid-column: 1; grid-row: 1 / span 2; }
+  .groups .g-host { grid-column: 2; grid-row: 1; }
+  .groups .g-power { grid-column: 2; grid-row: 2; }
+}
+@container (max-width: 380px) {
+  .toggles > label, .toggles > .row:not(.speed):not(.buttons) { grid-template-columns: minmax(0, 1fr) 160px; }
+}
 .status { font-size: 12px; color: var(--accent); }
-.card .toggles + details { margin-top: 8px; }
+.card .group + details { margin-top: 2px; }
 .speed { align-items: center; gap: 8px; }
 .speed button { white-space: nowrap; }
 dialog label.check { display: flex; align-items: center; gap: 8px; margin: 10px 0 4px; }
