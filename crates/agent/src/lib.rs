@@ -7,6 +7,7 @@
 mod backends;
 mod clipfiles;
 mod kvm;
+mod lid;
 mod share;
 mod remote;
 mod session;
@@ -253,6 +254,7 @@ impl Agent {
         tokio::spawn(session::reconnect_loop(inner.clone()));
         backends::start_features(&inner);
         kvm::start(&inner);
+        lid::start(&inner);
 
         let discovery = if let Some(dcfg) = cfg.discovery {
             let name = inner.settings.lock().unwrap().device_name.clone();
@@ -280,6 +282,7 @@ impl Agent {
             remote::stop_hosting_session(&self.inner, &s, "shutting down");
             s.conn.close(0u32.into(), b"shutting down");
         }
+        lid::release(&self.inner).await;
         self.inner.node.endpoint.close(0u32.into(), b"shutting down");
         let _ = tokio::time::timeout(Duration::from_secs(2), self.inner.node.endpoint.wait_idle()).await;
     }

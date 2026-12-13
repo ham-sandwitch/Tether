@@ -19,6 +19,7 @@ tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
 tether-agent = { path = "../../crates/agent" }
+tether-system = { workspace = true }
 tether-viewer = { path = "../../crates/viewer" }
 tether-net = { path = "../../crates/net" }
 tether-proto = { path = "../../crates/proto" }

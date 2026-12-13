@@ -5960,6 +5960,7 @@ dependencies = [
  "tether-agent",
  "tether-net",
  "tether-proto",
+ "tether-system",
  "tether-viewer",
  "tokio",
  "tracing",
@@ -6114,6 +6115,8 @@ version = "0.1.10"
 dependencies = [
  "anyhow",
  "mac_address",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "tether-proto",
  "tokio",
  "tracing",
