@@ -360,6 +360,7 @@ function peerCard(p) {
     qualitySelect(p),
     viewSizeSelect(p),
     permToggle(p, "view_privacy", "Cover its screen while I view it (Windows PCs)"),
+    permToggle(p, "view_record", "Record what I view (saved to Recordings in the downloads folder)"),
     h("div", { class: "row speed" },
       h("span", { class: "small muted grow" }, linkText(p)),
       h("button", { class: "small", disabled: !online || state.testing.has(p.id), onclick: () => runSpeedTest(p) }, "Test speed")));

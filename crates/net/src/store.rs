@@ -75,6 +75,9 @@ pub struct Permissions {
     /// When viewing *this peer's* screen: cover its own screens meanwhile
     /// (privacy mode; Windows hosts only).
     pub view_privacy: bool,
+    /// When viewing *this peer's* screen: save it to an MP4 in the
+    /// downloads folder's Recordings.
+    pub view_record: bool,
 }
 
 impl Default for Permissions {
@@ -95,6 +98,7 @@ impl Default for Permissions {
             view_quality_kbps: 0,
             view_size: ViewSize::Fit,
             view_privacy: false,
+            view_record: false,
         }
     }
 }

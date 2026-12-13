@@ -222,6 +222,22 @@ async fn run_viewer(
         }
     });
 
+    // Save the session to a file, if asked to on this device's card.
+    let recorder = if inner.permissions(&s.peer_id).view_record {
+        let name: String = s.name().chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let path = inner.settings.lock().unwrap().download_dir.join("Recordings").join(format!("{name} {stamp}.mp4"));
+        match tether_codec::Recorder::start(&path) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                inner.emit(AgentEvent::Error { message: format!("could not start recording: {e:#}") });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut asm = FrameAssembler::default();
     let mut lost_reported = 0u32;
     let mut last_kf_req = Instant::now() - Duration::from_secs(10);
@@ -232,6 +248,9 @@ async fn run_viewer(
             c = chunks.recv() => {
                 let Some(c) = c else { break false };
                 if let Some((_, key, data)) = asm.push(c) {
+                    if let Some(r) = &recorder {
+                        r.push(&data);
+                    }
                     // A failed write means the viewer window went away.
                     if write_frame(&mut wr, &ToViewer::Frame { data, keyframe: key }).await.is_err() {
                         break true;
@@ -278,6 +297,13 @@ async fn run_viewer(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let _ = child.start_kill();
+    if let Some(r) = recorder {
+        match tokio::task::spawn_blocking(move || r.finish()).await {
+            Ok(Ok(path)) => inner.emit(AgentEvent::Reveal { path: path.display().to_string() }),
+            Ok(Err(e)) => inner.emit(AgentEvent::Error { message: format!("recording not saved: {e:#}") }),
+            Err(_) => {}
+        }
+    }
     Ok(())
 }
 
