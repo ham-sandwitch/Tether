@@ -55,6 +55,9 @@ pub enum StreamKind {
     /// System audio while a remote-desktop session runs (unidirectional,
     /// host to viewer): [`AudioPacket`]s. Older versions ignore it.
     Audio = 8,
+    /// Something sent from a device card (unidirectional): one [`ShareItem`].
+    /// Older versions ignore it.
+    Share = 9,
 }
 
 /// Which copied file to send: entry `index` of the list with `hash`.
@@ -98,6 +101,7 @@ impl TryFrom<u8> for StreamKind {
             6 => Self::SpeedTest,
             7 => Self::ClipboardFetch,
             8 => Self::Audio,
+            9 => Self::Share,
             o => return Err(ProtoError::UnknownStream(o)),
         })
     }
@@ -285,6 +289,17 @@ pub enum FileMsg {
     Accept { offset: u64 },
     Decline { reason: String },
     Done { ok: bool, error: Option<String> },
+}
+
+/// Sent from one computer's device card to the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShareItem {
+    /// Open this web address there (http and https only).
+    Link(String),
+    /// Put this text on the clipboard there.
+    Text(String),
+    /// Press a media or volume key there (play/pause, next, volume...).
+    MediaKey(crate::input::Key),
 }
 
 /// About 10 ms of interleaved 16-bit PCM.

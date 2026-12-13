@@ -7,6 +7,7 @@
 mod backends;
 mod clipfiles;
 mod kvm;
+mod share;
 mod remote;
 mod session;
 mod settings;
@@ -106,6 +107,8 @@ pub enum AgentEvent {
     NotificationsStatus { status: String, detail: Option<String> },
     SystemActionResult { peer_id: String, action: SystemAction, ok: bool, error: Option<String> },
     Kvm { peer_id: String, active: bool },
+    /// A peer sent a link (opened) or text (now on the clipboard).
+    Shared { name: String, what: String, text: String },
     /// The pointer was locked to this computer (Ctrl+Alt+L), or unlocked.
     KvmLocked { locked: bool },
     /// Files are being dragged against the screen edge at (x, y), in pointer
@@ -480,6 +483,11 @@ impl Agent {
     pub async fn system_action(&self, peer_id: &str, action: SystemAction) -> Result<()> {
         let s = self.inner.session(peer_id).context("device is offline")?;
         s.send(Control::System(action))
+    }
+
+    /// Send a link (opened there), text (put on its clipboard) or a media key.
+    pub async fn share(&self, peer_id: &str, item: tether_proto::ShareItem) -> Result<()> {
+        share::send(&self.inner, peer_id, item).await
     }
 
     pub async fn wake(&self, peer_id: &str) -> Result<()> {

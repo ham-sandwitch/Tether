@@ -2,7 +2,7 @@
 //! the display awake, and running the user's hook commands.
 
 mod awake;
-pub use awake::{keep_awake, run_hook_command, AwakeGuard};
+pub use awake::{keep_awake, open_url, run_hook_command, AwakeGuard};
 
 use anyhow::{bail, Result};
 use tether_proto::SystemAction;

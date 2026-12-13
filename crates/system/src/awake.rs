@@ -112,3 +112,21 @@ pub fn run_hook_command(cmd: &str) {
         Err(e) => tracing::warn!("could not run {cmd:?}: {e}"),
     }
 }
+
+/// Open a web address in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    match r {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => tracing::warn!("could not open {url}: {e}"),
+    }
+}

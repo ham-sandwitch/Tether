@@ -440,6 +440,11 @@ async fn accept_uni(inner: Arc<Inner>, s: Arc<PeerSession>) {
                     }
                 }
                 Ok(StreamKind::Audio) => crate::remote::play_audio(&inner, &s, r).await,
+                Ok(StreamKind::Share) => {
+                    if let Ok(Some(item)) = read_frame::<_, tether_proto::ShareItem>(&mut r).await {
+                        crate::share::receive(&inner, &s, item);
+                    }
+                }
                 _ => {}
             }
         });

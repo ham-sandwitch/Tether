@@ -303,6 +303,21 @@ function kvmRow(p) {
       on ? "Arrange screens…" : "Set up…"));
 }
 
+// A link opens in the other computer's browser; other text lands on its clipboard.
+function shareRow(p, online) {
+  const input = h("input", { placeholder: "Link or text to send", disabled: !online });
+  const send = async () => {
+    const v = input.value.trim();
+    if (!v) return;
+    const link = /^https?:\/\/\S+$/i.test(v);
+    await call("share", { peerId: p.id, item: link ? { Link: v } : { Text: v } },
+      link ? `Opening the link on ${p.name}` : `Text copied on ${p.name}`);
+    input.value = "";
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+  return h("div", { class: "row" }, input, h("button", { class: "small", disabled: !online, onclick: send }, "Send"));
+}
+
 function peerCard(p) {
   const online = p.online;
   const status = state.pending.get(p.id) || "";
@@ -361,6 +376,14 @@ function peerCard(p) {
         remoteSelect(p),
         permToggle(p, "invert_scroll", "Reverse scrolling"),
         pointerSpeedSelect(p)),
+      group("Media and links", "g-media",
+        h("div", { class: "row buttons" },
+          ...[["MediaTrackPrevious", "⏮", "Previous track"], ["MediaPlayPause", "⏯", "Play or pause"], ["MediaTrackNext", "⏭", "Next track"],
+              ["AudioVolumeDown", "🔉", "Volume down"], ["AudioVolumeUp", "🔊", "Volume up"], ["AudioVolumeMute", "🔇", "Mute"]]
+            .map(([key, label, title]) => h("button", { class: "small", title, disabled: !online,
+              onclick: () => call("share", { peerId: p.id, item: { MediaKey: key } }) }, label))),
+        shareRow(p, online),
+        permToggle(p, "media", "May control media and volume here")),
       group("Power", "g-power",
         permToggle(p, "system_actions", "May lock / sleep / restart"),
         h("div", { class: "row buttons" },
@@ -854,6 +877,9 @@ T.event.listen("agent", ({ payload: ev }) => {
       break;
     case "kvm":
       refresh();
+      break;
+    case "shared":
+      toast(ev.what === "link" ? `${ev.name} opened a link: ${ev.text}` : `${ev.name} sent text, now on the clipboard: ${ev.text}`, 5000);
       break;
     case "kvm_locked":
       toast(ev.locked ? "Pointer locked to this computer (Ctrl+Alt+L to unlock)" : "Pointer unlocked");

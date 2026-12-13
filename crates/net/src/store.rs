@@ -52,6 +52,8 @@ pub struct Permissions {
     pub files: bool,
     pub system_actions: bool,
     pub kvm: bool,
+    /// May this peer play, pause and skip media and change the volume here?
+    pub media: bool,
     /// Shortcuts when this computer's keyboard controls the peer.
     pub shortcuts: Shortcuts,
     /// When the peer controls this computer: reverse its scroll direction.
@@ -81,6 +83,7 @@ impl Default for Permissions {
             files: true,
             system_actions: false,
             kvm: false,
+            media: true,
             shortcuts: Shortcuts::Natural,
             invert_scroll: false,
             pointer_speed: 100,
