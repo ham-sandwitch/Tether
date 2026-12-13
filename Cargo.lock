@@ -5873,6 +5873,7 @@ version = "0.1.8"
 dependencies = [
  "anyhow",
  "tracing",
+ "windows",
 ]
 
 [[package]]

@@ -80,6 +80,7 @@ extern "C" {
     static kCVPixelBufferWidthKey: CFStringRef;
     static kCVPixelBufferHeightKey: CFStringRef;
     static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_601_4: CFStringRef;
     fn CVPixelBufferPoolCreatePixelBuffer(alloc: CFAllocatorRef, pool: CVPixelBufferPoolRef, out: *mut CVPixelBufferRef) -> i32;
     fn CVPixelBufferLockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> i32;
@@ -119,6 +120,7 @@ extern "C" {
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
     static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
     fn VTCompressionSessionCreate(
@@ -292,6 +294,8 @@ impl VtEncoder {
             if st != 0 {
                 bail!("the hardware encoder refused Constrained Baseline (error {st})");
             }
+            // Tether's decoder converts with BT.601, H.264's default.
+            set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
             let n = number_f64(enc.fps as f64);
             set(kVTCompressionPropertyKey_ExpectedFrameRate, n);
             CFRelease(n);

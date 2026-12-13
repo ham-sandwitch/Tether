@@ -2,7 +2,9 @@
 //!
 //! * macOS: VideoToolbox in low-latency mode (one frame in, one frame out,
 //!   no reordering, always on the media engine).
-//! * Elsewhere: not available yet; [`HwEncoder::new`] returns an error and
+//! * Windows: Media Foundation's hardware H.264 encoder (NVENC, Quick Sync
+//!   or AMF), in low-latency CBR mode.
+//! * Elsewhere: none; [`HwEncoder::new`] returns an error and
 //!   the caller keeps using OpenH264.
 //!
 //! The encoder takes tightly packed RGBA rows and returns Annex-B H.264
@@ -24,12 +26,16 @@ pub struct HwFrame {
 
 #[cfg(target_os = "macos")]
 mod vt;
+#[cfg(target_os = "windows")]
+mod mf;
 
 /// A hardware H.264 encoder for one fixed picture size.
 pub struct HwEncoder {
     #[cfg(target_os = "macos")]
     inner: vt::VtEncoder,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    inner: mf::MfEncoder,
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     _never: std::convert::Infallible,
 }
 
@@ -43,7 +49,11 @@ impl HwEncoder {
         {
             Ok(Self { inner: vt::VtEncoder::new(width, height, fps, bitrate_bps)? })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Self { inner: mf::MfEncoder::new(width, height, fps, bitrate_bps)? })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (width, height, fps, bitrate_bps);
             anyhow::bail!("no hardware video encoder on this system yet")
@@ -53,11 +63,11 @@ impl HwEncoder {
     /// Encode `rgba` (`width × height × 4` bytes). `None` when the encoder
     /// dropped the frame to stay within its bitrate.
     pub fn encode_rgba(&mut self, rgba: &[u8], keyframe: bool) -> Result<Option<HwFrame>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.inner.encode_rgba(rgba, keyframe)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (rgba, keyframe);
             match self._never {}
@@ -65,9 +75,9 @@ impl HwEncoder {
     }
 
     pub fn set_bitrate(&mut self, bps: u32) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.set_bitrate(bps);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = bps;
             match self._never {}
