@@ -259,11 +259,41 @@ impl VideoEncoder for StripedEncoder {
     }
 }
 
+/// A stripe's decoder: the OS's hardware one when there is one, else OpenH264.
+enum StripeDec {
+    Sw(H264Decoder),
+    Hw(tether_hwcodec::HwDecoder),
+}
+
+impl StripeDec {
+    fn new() -> Result<Self> {
+        match tether_hwcodec::HwDecoder::new() {
+            Ok(d) => Ok(Self::Hw(d)),
+            Err(_) => Ok(Self::Sw(H264Decoder::new()?)),
+        }
+    }
+
+    fn decode_into(&mut self, data: &[u8], (w, h): (u32, u32), out: &mut [u8], threads: usize) -> Result<Option<(u32, u32)>> {
+        match self {
+            Self::Sw(d) => d.decode_into(data, (w, h), out, threads),
+            Self::Hw(d) => match d.decode_into(data, w, h, out) {
+                Ok(wrote) => Ok(wrote.then_some((w, h))),
+                Err(e) => {
+                    // Fall back for good; the viewer asks for a keyframe.
+                    tracing::info!("hardware decoding stopped: {e:#}");
+                    *self = Self::Sw(H264Decoder::new()?);
+                    Err(e)
+                }
+            },
+        }
+    }
+}
+
 /// Decodes [`StripedEncoder`] frames, each stripe on its own thread, into one
 /// picture that keeps unchanged stripes from before.
 #[derive(Default)]
 pub struct StripedDecoder {
-    decoders: Vec<H264Decoder>,
+    decoders: Vec<StripeDec>,
     layout: Vec<(u32, u32)>,
     canvas: Option<RgbaImage>,
 }
@@ -317,7 +347,7 @@ impl VideoDecoder for StripedDecoder {
         }
         if layout != self.layout || self.canvas.as_ref().map(|c| (c.width, c.height)) != Some((w, h)) {
             // New size: start over (the encoder starts with keyframes too).
-            self.decoders = (0..layout.len()).map(|_| H264Decoder::new()).collect::<Result<_>>()?;
+            self.decoders = (0..layout.len()).map(|_| StripeDec::new()).collect::<Result<_>>()?;
             self.layout = layout.clone();
             self.canvas = Some(RgbaImage::new(w, h));
         }

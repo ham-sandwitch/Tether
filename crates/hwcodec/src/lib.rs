@@ -26,6 +26,8 @@ pub struct HwFrame {
 
 #[cfg(target_os = "macos")]
 mod vt;
+#[cfg(target_os = "macos")]
+mod vtdec;
 #[cfg(target_os = "windows")]
 mod mf;
 
@@ -85,6 +87,73 @@ impl HwEncoder {
     }
 }
 
+/// A hardware H.264 decoder that writes RGBA (macOS: VideoToolbox).
+pub struct HwDecoder {
+    #[cfg(target_os = "macos")]
+    inner: vtdec::VtDecoder,
+    #[cfg(not(target_os = "macos"))]
+    _never: std::convert::Infallible,
+}
+
+impl HwDecoder {
+    pub fn new() -> Result<Self> {
+        if disabled() {
+            anyhow::bail!("hardware video is turned off (TETHER_SOFTWARE_VIDEO)");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self { inner: vtdec::VtDecoder::new() })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            anyhow::bail!("no hardware video decoder on this system yet")
+        }
+    }
+
+    /// Decode Annex-B `data` into `out` (`width × height` RGBA). Returns
+    /// whether a picture was written (false before the first keyframe).
+    pub fn decode_into(&mut self, data: &[u8], width: u32, height: u32, out: &mut [u8]) -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.decode_into(data, width, height, out)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (data, width, height, out);
+            match self._never {}
+        }
+    }
+}
+
+/// Split Annex-B into NAL units (without start codes).
+pub fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut start = None;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            if let Some(s) = start {
+                let mut end = i;
+                // A 4-byte start code's leading zero belongs to it.
+                if end > s && data[end - 1] == 0 {
+                    end -= 1;
+                }
+                out.push(&data[s..end]);
+            }
+            i += 3;
+            start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(s) = start {
+        if s < data.len() {
+            out.push(&data[s..]);
+        }
+    }
+    out
+}
+
 /// `TETHER_SOFTWARE_VIDEO=1` forces OpenH264, for comparing or working
 /// around a misbehaving hardware encoder.
 pub fn disabled() -> bool {
@@ -137,6 +206,28 @@ mod tests {
         avcc_to_annexb(&avcc, 4, &mut out).unwrap();
         assert_eq!(out, [0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41]);
         assert!(avcc_to_annexb(&[0, 0, 0, 9, 1], 4, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn splits_annexb() {
+        let d = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5];
+        assert_eq!(split_annexb(&d), vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
+    }
+
+    /// Hardware encode then hardware decode, where both exist.
+    #[test]
+    fn decodes_when_available() {
+        let (w, h) = (640, 368);
+        let (Ok(mut enc), Ok(mut dec)) = (HwEncoder::new(w, h, 30, 6_000_000), HwDecoder::new()) else {
+            eprintln!("skipping: no hardware codec");
+            return;
+        };
+        let img: Vec<u8> = (0..w * h).flat_map(|i| [(i % 200) as u8, 120, 60, 255]).collect();
+        let f = enc.encode_rgba(&img, true).unwrap().expect("first frame");
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        assert!(dec.decode_into(&f.data, w, h, &mut out).unwrap());
+        let err: u64 = out.iter().zip(&img).map(|(a, b)| (*a as i64 - *b as i64).unsigned_abs()).sum();
+        assert!(err / (w * h * 4) as u64 <= 12, "mean error {}", err / (w * h * 4) as u64);
     }
 
     #[test]

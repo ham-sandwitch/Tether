@@ -115,35 +115,7 @@ impl Enc {
     }
 }
 
-/// Split Annex-B into NAL units (without start codes).
-pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut start = None;
-    while i + 3 <= data.len() {
-        let sc3 = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1;
-        if sc3 {
-            if let Some(s) = start {
-                let mut end = i;
-                // A 4-byte start code's leading zero belongs to it.
-                if end > s && data[end - 1] == 0 {
-                    end -= 1;
-                }
-                out.push(&data[s..end]);
-            }
-            i += 3;
-            start = Some(i);
-        } else {
-            i += 1;
-        }
-    }
-    if let Some(s) = start {
-        if s < data.len() {
-            out.push(&data[s..]);
-        }
-    }
-    out
-}
+pub use tether_hwcodec::split_annexb as nal_units;
 
 fn run(file: std::fs::File, path: PathBuf, shared: Arc<(Mutex<Slot>, Condvar)>) -> Result<PathBuf> {
     let mut dec = StripedDecoder::new()?;
