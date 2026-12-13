@@ -241,10 +241,17 @@ mod tests {
         assert!(dec.decode_into(&f.data, w, h, &mut out).unwrap());
         let e = mean_error(&flat, &out);
         assert!(e <= 4.0, "flat colour came back off by {e:.1} on average: {:?}", &out[..4]);
-        let f = enc.encode_rgba(&detail, true).unwrap().expect("second frame");
-        assert!(dec.decode_into(&f.data, w, h, &mut out).unwrap());
-        let e = mean_error(&detail, &out);
-        assert!(e <= 16.0, "detailed picture off by {e:.1} on average");
+        // A detailed picture starts rough and sharpens as it is re-encoded
+        // while still, as Tether does for a still screen.
+        let mut first = None;
+        for i in 0..30 {
+            if let Some(f) = enc.encode_rgba(&detail, i == 0).unwrap() {
+                assert!(dec.decode_into(&f.data, w, h, &mut out).unwrap());
+                first.get_or_insert(mean_error(&detail, &out));
+            }
+        }
+        let (first, last) = (first.expect("frames"), mean_error(&detail, &out));
+        assert!(last <= first && last <= 10.0, "detailed picture off by {first:.1}, then {last:.1} after refining");
     }
 
     #[test]
