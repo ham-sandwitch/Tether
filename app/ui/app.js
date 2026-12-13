@@ -326,6 +326,14 @@ function renderBanners() {
       h("span", {}, `🖥 ${name} is viewing and controlling this computer.`),
       h("button", { onclick: () => call("stop_hosting", { peerId }) }, "Stop sharing")));
   }
+  if (state.update) {
+    const u = state.update;
+    box.append(h("div", { class: "banner info" },
+      h("span", {}, `Tether ${u.version} is available (you have ${u.current}).`),
+      h("div", { class: "row" },
+        h("button", { class: "small primary", onclick: () => openRelease(u.url) }, "Download"),
+        h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))));
+  }
   if (state.notifyWarning) {
     const { status, detail } = state.notifyWarning;
     box.append(h("div", { class: "banner info" },
@@ -395,6 +403,14 @@ async function renderPermissions() {
     rows.push(
       row("Screen recording", s.screen_recording, "screen", "Lets other devices see this screen."),
       row("Accessibility", s.accessibility, "accessibility", "Lets other devices control this computer, and the shared keyboard & mouse."));
+  }
+  if (state.update) {
+    const u = state.update;
+    box.append(h("div", { class: "banner info" },
+      h("span", {}, `Tether ${u.version} is available (you have ${u.current}).`),
+      h("div", { class: "row" },
+        h("button", { class: "small primary", onclick: () => openRelease(u.url) }, "Download"),
+        h("button", { class: "small ghost", onclick: () => { localStorage.setItem("skipVersion", u.version); state.update = null; renderBanners(); } }, "Skip this version"))));
   }
   if (state.notifyWarning) {
     rows.push(row(mac ? "Full Disk Access (notifications)" : "Notification access", false, mac ? "files" : "notifications",
@@ -467,6 +483,72 @@ T.event.listen("agent", ({ payload: ev }) => {
       break;
   }
 });
+
+// ---------------------------------------------------------------- updates
+const RELEASES_API = "https://api.github.com/repos/ham-sandwitch/Tether/releases/latest";
+const DAY = 24 * 60 * 60 * 1000;
+
+// Compare "1.2.3" style versions; a pre-release suffix sorts before the release.
+function cmpVersion(a, b) {
+  const parse = (v) => {
+    const [core, pre] = v.replace(/^v/, "").split("-", 2);
+    return { nums: core.split(".").map((n) => parseInt(n, 10) || 0), pre };
+  };
+  const x = parse(a), y = parse(b);
+  for (let i = 0; i < Math.max(x.nums.length, y.nums.length); i++) {
+    const d = (x.nums[i] || 0) - (y.nums[i] || 0);
+    if (d) return Math.sign(d);
+  }
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre < y.pre ? -1 : 1;
+}
+
+function openRelease(url) {
+  if (T.opener?.openUrl) T.opener.openUrl(url);
+  else invoke("plugin:opener|open_url", { url });
+}
+
+async function checkForUpdate(manual) {
+  const status = $("#update-status");
+  if (manual) status.textContent = "Checking…";
+  try {
+    const current = await T.app.getVersion();
+    const r = await fetch(RELEASES_API, { headers: { Accept: "application/vnd.github+json" } });
+    localStorage.setItem("lastUpdateCheck", String(Date.now()));
+    if (r.status === 404) {
+      status.textContent = `You have ${current}. No releases have been published yet.`;
+      return;
+    }
+    if (!r.ok) throw new Error(`GitHub answered ${r.status}`);
+    const rel = await r.json();
+    const version = String(rel.tag_name || "").replace(/^v/, "");
+    if (version && cmpVersion(version, current) > 0) {
+      status.textContent = `Version ${version} is available.`;
+      if (manual || localStorage.getItem("skipVersion") !== version) {
+        state.update = { version, current, url: rel.html_url };
+        renderBanners();
+      }
+    } else {
+      status.textContent = `You have the latest version (${current}).`;
+    }
+  } catch (e) {
+    status.textContent = manual ? `Could not check for updates: ${e.message || e}` : "";
+  }
+}
+
+const autoUpdate = $("#auto-update");
+autoUpdate.checked = localStorage.getItem("autoUpdate") !== "off";
+autoUpdate.addEventListener("change", () => localStorage.setItem("autoUpdate", autoUpdate.checked ? "on" : "off"));
+$("#btn-check-update").addEventListener("click", () => checkForUpdate(true));
+
+function maybeCheckForUpdate() {
+  const last = Number(localStorage.getItem("lastUpdateCheck") || 0);
+  if (autoUpdate.checked && Date.now() - last > DAY) checkForUpdate(false);
+}
+setTimeout(maybeCheckForUpdate, 5000);
+setInterval(maybeCheckForUpdate, 60 * 60 * 1000);
 
 refresh();
 renderTransfers();

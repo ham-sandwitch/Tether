@@ -70,8 +70,12 @@
           <textarea name="muted_apps" rows="3" placeholder="Slack&#10;Mail"></textarea>
         </label>
         <label class="check"><input type="checkbox" id="autostart" /> Start Tether when I log in</label>
+        <label class="check"><input type="checkbox" id="auto-update" /> Check for new versions every day</label>
         <div class="row"><button class="primary" type="submit">Save</button><span id="saved" class="muted small"></span></div>
       </form>
+
+      <h2>Updates</h2>
+      <div class="row"><button type="button" id="btn-check-update">Check for updates</button><span id="update-status" class="muted small"></span></div>
 
       <h2>Permissions</h2>
       <div id="perms" class="list"></div>

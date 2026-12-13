@@ -65,6 +65,20 @@ The tests cover the protocol, pairing (including wrong codes and mismatched cert
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the tests on Linux, Windows and macOS, then builds the Windows installers and a universal macOS `.dmg`.
 
+### Releasing
+
+The app checks `https://api.github.com/repos/ham-sandwitch/Tether/releases/latest` once a day (and from **Settings → Check for updates**). When the latest release is newer than the running version, it shows a banner linking to the release page. To publish a release, set the same version in `Cargo.toml` (`workspace.package.version`) and `app/src-tauri/tauri.conf.json`, commit, then push a matching tag:
+
+```bash
+git tag v0.2.0
+```
+
+```bash
+git push origin v0.2.0
+```
+
+CI builds the installers and publishes them as a GitHub release. It refuses to publish if the tag doesn't match the app version.
+
 `tetherd` is a headless agent with a text console, useful for debugging:
 
 ```bash
